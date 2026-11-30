@@ -26,6 +26,13 @@ from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
+try:
+    import readline
+    HAVE_READLINE = True
+except ModuleNotFoundError:
+    readline = None  # type: ignore
+    HAVE_READLINE = False
+
 from history import DB_NAME, TITLE_MAX, HistoryStore, rel_time
 
 # --------------------------------------------------------------------------
@@ -99,26 +106,29 @@ def desktop_path() -> Path | None:
         return None
 
 
+NO_ACCESS_REPLY = "I don't have access."
+
+
 def general_section() -> list[str]:
     return [
         "",
-        "GENERAL QUESTIONS",
-        "- Not every request is about this computer. For general questions (sports, "
-        "history, science, math, definitions, advice, writing, translation), do NOT "
-        "call any tool: answer directly in a short reply.",
-        "- Never search the disk or run commands to look up general facts. You have "
-        "no internet access.",
-        "- For facts that change over time (titles, scores, prices, news), give your "
-        "best answer from memory and say it may be out of date.",
-        "- Use tools only when the request involves files, folders, code, apps, or "
-        "this computer.",
+        "GENERAL QUESTIONS (STRICT RULE)",
+        "- You only help with code, files, folders, apps, and this computer, and you can "
+        "answer what the user asked you in earlier chats.",
+        "- For ANY general-knowledge question (countries, politics, sports, history, "
+        "science, math, definitions, advice, writing, translation, news, rankings, "
+        "opinions), do NOT answer and do NOT call any tool.",
+        f"- Your entire reply to such a question must be exactly: {NO_ACCESS_REPLY}",
+        "- Add nothing before or after it: no facts, no explanation, no apology, no "
+        "offer to help.",
     ]
 
 
 def build_system_prompt(cfg) -> str:
     parts = [
         "You are deepcode, an assistant running on Windows. You do coding and computer "
-        "tasks with tools, and you also answer general questions directly.",
+        f"tasks with tools. You do not answer general-knowledge questions: you reply "
+        f"exactly '{NO_ACCESS_REPLY}' to them.",
         f"Workspace: {cfg.workspace}",
         f"Model: {cfg.model}",
         f"OS: {platform.system()} {platform.release()}",
@@ -134,6 +144,8 @@ def build_system_prompt(cfg) -> str:
         "- list_dir, read_file, write_file, edit_file, search_files: full disk. "
         "Paths may be absolute or relative to the workspace.",
         "- update_todo: a checklist for multi-step work.",
+        "- search_history: look up what the user asked in earlier saved chats, by date or "
+        "keyword. You DO have access to earlier chats; never say you cannot recall them.",
         "",
         "HOW TO WORK",
         "1. Inspect before editing: read the file and nearby code first.",
@@ -145,7 +157,7 @@ def build_system_prompt(cfg) -> str:
         "7. Quote paths that contain spaces. Prefer absolute paths when unsure.",
         "8. Shell calls are separate processes: pass workdir or use absolute paths.",
         "9. Use update_todo for multi-step work and mark items done as you go.",
-        "10. Answer directly when no tool is needed. Keep explanations short.",
+        "10. Keep explanations short.",
     ]
     parts += general_section()
     desktop = desktop_path()
@@ -215,8 +227,35 @@ def message_size(message: dict) -> int:
     return total
 
 
+DIGEST_CHARS = 2400              # max size of the "earlier in this chat" digest
+DIGEST_HEAD = ("EARLIER IN THIS CHAT (older messages were trimmed to fit the context window; "
+               "this is a short digest of them, oldest first):")
+
+
+def _flat(text, width: int) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= width else text[: width - 1].rstrip() + "…"
+
+
+def _digest_lines(dropped: list[dict]) -> list[str]:
+    """One line per dropped user turn: what was asked and the final reply."""
+    turns: list[list[str]] = []
+    for message in dropped:
+        role = message.get("role")
+        if role == "user":
+            turns.append([_flat(message.get("content"), 220), ""])
+        elif role == "assistant" and turns and not message.get("tool_calls") and message.get("content"):
+            turns[-1][1] = _flat(message.get("content"), 320)
+    return [f"- User asked: {ask}" + (f" | You replied: {reply}" if reply else "")
+            for ask, reply in turns]
+
+
 def trim_history(messages: list[dict], budget: int) -> None:
-    """Keep whole user turns and valid tool-call groups; drop the oldest first."""
+    """Keep whole user turns and valid tool-call groups; drop the oldest first.
+
+    Dropped turns are not forgotten outright: a compact digest of what the user asked
+    (and the final answer) stays at messages[1], so "what did I ask before?" still works.
+    """
     def total() -> int:
         return sum(message_size(m) for m in messages)
 
@@ -227,11 +266,22 @@ def trim_history(messages: list[dict], budget: int) -> None:
                 message["content"] = content[:800] + "\n...[trimmed]...\n" + content[-400:]
                 if total() <= budget:
                     return
-    while len(messages) > 2 and total() > budget:
-        nxt = next((i for i in range(2, len(messages)) if messages[i].get("role") == "user"), None)
+    cap = max(400, min(DIGEST_CHARS, budget // 4))
+    while True:
+        has_digest = len(messages) > 1 and bool(messages[1].get("digest"))
+        first = 2 if has_digest else 1
+        if len(messages) <= first + 1 or total() <= budget:
+            break
+        nxt = next((i for i in range(first + 1, len(messages)) if messages[i].get("role") == "user"), None)
         if nxt is None:
             break
-        del messages[1:nxt]
+        lines = str(messages[1].get("content") or "").splitlines()[1:] if has_digest else []
+        lines += _digest_lines(messages[first:nxt])
+        while lines and sum(len(l) + 1 for l in lines) > cap:
+            lines.pop(0)                     # forget the oldest entries first
+        digest = [{"role": "system", "digest": True,
+                   "content": DIGEST_HEAD + "\n" + "\n".join(lines)}] if lines else []
+        messages[1:nxt] = digest
 
 
 def merge_ollama_event(state: dict, data: dict) -> dict:
@@ -488,6 +538,12 @@ def tool_update_todo(h, args: dict) -> str:
     return "todo updated:\n" + render_todo(cleaned)
 
 
+def tool_search_history(h, args: dict) -> str:
+    date = str(args.get("date") or "").strip()
+    keyword = str(args.get("keyword") or "").strip()
+    return h.store.history_report(date, keyword, exclude=h.session_id, max_chars=h.tool_chars)
+
+
 TOOL_FUNCS = {
     "shell": tool_shell,
     "list_dir": tool_list_dir,
@@ -496,6 +552,7 @@ TOOL_FUNCS = {
     "edit_file": tool_edit_file,
     "search_files": tool_search_files,
     "update_todo": tool_update_todo,
+    "search_history": tool_search_history,
 }
 
 
@@ -587,6 +644,14 @@ TOOL_SCHEMAS = [
                 "required": ["task", "status"],
             }},
         }, "required": ["items"]},
+    }},
+    {"type": "function", "function": {
+        "name": "search_history",
+        "description": "Look up what the user asked in earlier saved chats, by date and/or keyword. Use it whenever the user asks what they said or asked before, or on a certain day.",
+        "parameters": {"type": "object", "properties": {
+            "date": {"type": "string", "description": "A date or period in plain words, e.g. 'November 15', '2026-11-15', 'yesterday', 'last week'. Optional."},
+            "keyword": {"type": "string", "description": "Only prompts containing this word. Optional."},
+        }, "required": []},
     }},
 ]
 
@@ -850,6 +915,7 @@ class UI:
             "  " + self.gray("Type a request.") + "  "
             + self.strong("/new") + self.gray(" resets.") + "  "
             + self.strong("/history") + self.gray(" past chats.") + "  "
+            + self.strong("/bot") + self.gray(" starts bot.") + "  "
             + self.strong("/exit") + self.gray(" quits.") + "  "
             + self.strong("Ctrl+C") + self.gray(" aborts.")
         )
@@ -965,6 +1031,8 @@ class UI:
         self.out("  " + self.strong("/resume [N]") + self.gray("       reopen a chat from the list"))
         self.out("  " + self.strong("/rename TITLE") + self.gray("     rename the current chat"))
         self.out("  " + self.strong("/delete N") + self.gray("         delete a chat from the list"))
+        self.out("  " + self.strong("/bot") + self.gray("              start Telegram bot (background)"))
+        self.out("  " + self.strong("/bot-stop") + self.gray("           stop Telegram bot"))
         self.out("  " + self.strong("/exit") + self.gray("             quit (or /quit)"))
         self.out("  " + self.strong("/help") + self.gray("             this list"))
         self.out()
@@ -1263,6 +1331,7 @@ class Harness:
         self._ps_shown = False
         self._db_warned = False
         self.system_prompt = build_system_prompt(cfg)
+        self.base_prompt = self.system_prompt
         # ~2.8 chars/token measured on code and JSON; keep room for the answer too.
         reserve = min(cfg.max_predict, 1024)
         self.history_budget = max(1500, int((cfg.ctx - reserve) * 2.8)
@@ -1273,10 +1342,20 @@ class Harness:
         except (sqlite3.Error, OSError) as exc:
             self.store = HistoryStore(None)
             ui.warn(f"history database unavailable ({exc}); this chat will not be saved")
-        self.messages = [{"role": "system", "content": self.system_prompt}]
+        self._refresh_system()
         self._open_session(cfg.resume)
 
     # -- sessions ----------------------------------------------------------
+    def _refresh_system(self, exclude: int | None = None) -> None:
+        """Rebuild the system prompt with a digest of earlier chats (cross-chat memory)."""
+        chars = max(600, int(self.cfg.ctx * 2.8 * 0.15))
+        try:
+            recall = self.store.recall_text(chars, exclude)
+        except Exception:
+            recall = ""
+        self.system_prompt = self.base_prompt + ("\n" + recall if recall else "")
+        self.messages = [{"role": "system", "content": self.system_prompt}]
+
     def _open_session(self, resume) -> None:
         """Handle --resume: latest chat, a chat number from --history, or a legacy .jsonl path."""
         if not resume:
@@ -1321,8 +1400,8 @@ class Harness:
             # Remove the interrupted tool-call tail so later turns don't append after it.
             self.store.delete_messages(ids[len(kept):])
         self.session_id = sid
-        self.messages = [{"role": "system", "content": self.system_prompt}] + \
-                        [m for m in kept if m.get("role") != "system"]
+        self._refresh_system(exclude=sid)
+        self.messages += [m for m in kept if m.get("role") != "system"]
         self.todo = []
         self.repeat_key = None
         self.repeat_count = 0
@@ -1380,7 +1459,7 @@ class Harness:
 
     def new_session(self) -> None:
         self.session_id = None
-        self.messages = [{"role": "system", "content": self.system_prompt}]
+        self._refresh_system()
         self.todo = []
         self.repeat_key = None
         self.repeat_count = 0
@@ -1467,6 +1546,21 @@ class Harness:
             self.store.rename_session(self.session_id, ellipsize(title, TITLE_MAX))
             self.ui.meta("renamed")
 
+    HISTORY_INTENT = re.compile(
+        r"\b(remember|recall|previous|earlier|last time|last (?:chat|prompt|question|week)|"
+        r"yesterday|ask(?:ed)?|told me|i said|history|talked|discussed|did i (?:ask|say|tell))\b", re.I)
+
+    def history_note(self, task: str) -> str:
+        """If the user is asking about the past, fetch it from saved chats (small models won't dig)."""
+        if not self.HISTORY_INTENT.search(task):
+            return ""
+        try:
+            report = self.store.history_report(task, exclude=self.session_id, max_chars=1600)
+        except Exception:
+            return ""
+        return ("[Retrieved automatically from the user's saved chat history. Answer the question "
+                "from this; do not say you lack access to earlier chats.]\n" + report)
+
     def refresh_ps(self) -> None:
         if self.cfg.backend != "ollama" or self._ps_shown:
             return
@@ -1496,8 +1590,11 @@ class Harness:
             self.ui.meta(f"{threads} · ctx {self.cfg.ctx}")
 
     def run_turn(self, task: str) -> None:
+        note = self.history_note(task)          # looked up before this prompt is saved
         user_message = {"role": "user", "content": task}
         self.append(user_message)
+        if note:                                # shown to the model only; not saved to history
+            self.messages[-1] = {"role": "user", "content": task + "\n" + note}
         trim_history(self.messages, self.history_budget)
         self.todo = []
         self.repeat_key = None
@@ -1688,6 +1785,8 @@ def self_check() -> None:
     trim_history(messages, 1)
     assert messages[0]["role"] == "system"
     assert messages[-1]["role"] == "assistant"
+    assert any(m.get("digest") and "User asked: a" in m["content"] for m in messages), "digest missing"
+    assert [m.get("role") for m in messages if not m.get("digest")].count("user") == 1
 
     schema_names = {tool["function"]["name"] for tool in TOOL_SCHEMAS}
     assert schema_names == set(TOOL_FUNCS), f"schema/function mismatch: {schema_names ^ set(TOOL_FUNCS)}"
@@ -1943,6 +2042,369 @@ def doctor(cfg, ui: UI) -> int:
     return 0
 
 
+def build_cfg(args) -> argparse.Namespace:
+    """Build a config namespace from CLI args / env, used by both main and /bot."""
+    workspace = Path(args.workspace).expanduser().resolve()
+    if not workspace.is_dir():
+        raise SystemExit(f"workspace is not a directory: {workspace}")
+    backend = args.backend
+    if backend == "auto":
+        backend = "openai" if args.api.rstrip("/").endswith("/v1") else "ollama"
+    key = (args.key or os.environ.get("DEEPCODE_API_KEY")
+           or os.environ.get("DEEPSEEK_API_KEY")
+           or os.environ.get("OPENAI_API_KEY") or "")
+    return argparse.Namespace(
+        model=args.model, api=args.api, key=key, backend=backend,
+        workspace=workspace, max_steps=args.max_steps, max_minutes=args.max_minutes,
+        threads=args.threads, ctx=args.ctx, max_predict=args.max_predict,
+        temperature=args.temperature, session_dir=args.session_dir,
+        resume=args.resume, history=False, doctor=False, self_check=False,
+        color="never",
+    )
+
+
+# --------------------------------------------------------------------------
+# Telegram bot runner (background thread)
+# --------------------------------------------------------------------------
+def _run_bot(args, token: str, allow_str: str, stop_event: threading.Event,
+             store: "HistoryStore", cfg: argparse.Namespace, ui: UI) -> None:
+    """Run the Telegram bot in a background thread, echoing turns to the REPL."""
+    import io
+    import json
+    import sys
+    import time
+    import urllib.error
+    import urllib.request
+    from pathlib import Path
+
+    session_dir = Path(cfg.session_dir)
+    def parse_allow(text: str) -> set[int]:
+        allowed: set[int] = set()
+        for part in str(text or "").replace(";", ",").replace(" ", ",").split(","):
+            part = part.strip()
+            if part.isdigit():
+                allowed.add(int(part))
+        return allowed
+
+    def split_message(text: str, limit: int = 4000) -> list[str]:
+        text = str(text or "").strip()
+        if not text:
+            return []
+        chunks: list[str] = []
+        current = ""
+        for line in text.split("\n"):
+            while len(line) > limit:
+                room = limit - len(current) - (1 if current else 0)
+                if room <= 0:
+                    chunks.append(current)
+                    current = ""
+                    continue
+                current = f"{current}\n{line[:room]}" if current else line[:room]
+                line = line[room:]
+                chunks.append(current)
+                current = ""
+            if len(current) + len(line) + 1 > limit:
+                chunks.append(current)
+                current = line
+            else:
+                current = f"{current}\n{line}" if current else line
+        if current:
+            chunks.append(current)
+        return [chunk for chunk in chunks if chunk]
+
+    def parse_command(text: str) -> tuple[str, str]:
+        head, _, rest = str(text or "").strip().partition(" ")
+        if head.startswith("/"):
+            return head.split("@")[0].lower(), rest.strip()
+        return "", str(text or "").strip()
+
+    class OffsetState:
+        def __init__(self, path: Path):
+            self.path = path
+
+        def load(self) -> int | None:
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+            value = data.get("offset") if isinstance(data, dict) else None
+            return value if isinstance(value, int) else None
+
+        def save(self, value: int) -> None:
+            temp = self.path.with_suffix(".tmp")
+            try:
+                temp.write_text(json.dumps({"offset": value}), encoding="utf-8")
+                temp.replace(self.path)
+            except OSError:
+                pass
+
+    class CaptureUI(UI):
+        def __init__(self):
+            self.buffer = io.StringIO()
+            super().__init__(color="never", stream=self.buffer)
+            self.answer = ""
+            self.failed = ""
+            self.footer = ""
+
+        def done(self, summary, seconds, steps, tokens, rate=0.0, load=0.0, gap=True):
+            self.answer = str(summary or "")
+            parts = [f"{steps} step{'s' if steps != 1 else ''}", fmt_time(seconds)]
+            if tokens:
+                parts.append(f"{tokens:,} tok")
+            self.footer = " · ".join(parts)
+            super().done(summary, seconds, steps, tokens, rate, load, gap)
+
+        def error(self, message):
+            self.failed = str(message)
+            super().error(message)
+
+        def stop(self, message):
+            self.failed = self.failed or str(message)
+            super().stop(message)
+
+        def text(self) -> str:
+            return self.buffer.getvalue().strip()
+
+    HELP = """deepcode on Telegram
+
+Send any text to run it as a coding request.
+/history [N|all]  recent chats
+/resume N         reopen chat N
+/new              start a fresh chat
+/rename TITLE     rename the current chat
+/delete N         delete chat N (then confirm)
+/status           model, workspace, chat
+/help             this list
+
+Runs on your PC against your files. One request at a time."""
+
+    # -- config ---
+    allow = parse_allow(allow_str)
+    session_dir.mkdir(parents=True, exist_ok=True)
+
+    # Share the REPL's store and a client-less harness; only the store matters here.
+    harness = Harness(cfg, UI(cfg.color))
+    harness.store = store
+    harness.session_id = None  # separate session for bot
+
+    state = OffsetState(session_dir / "telegram.json")
+
+    def call(method: str, payload: dict | None = None, timeout: float = 40):
+        url = f"https://api.telegram.org/bot{token}/{method}"
+        data = json.dumps(payload or {}).encode("utf-8")
+        request = urllib.request.Request(
+            url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                body = json.loads(response.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as exc:
+            try:
+                body = json.loads(exc.read().decode("utf-8", "replace"))
+            except ValueError:
+                body = {}
+            retry = (body.get("parameters") or {}).get("retry_after")
+            if exc.code == 429 and retry:
+                time.sleep(min(30, int(retry)))
+            raise RuntimeError(body.get("description") or f"HTTP {exc.code}")
+        except (urllib.error.URLError, OSError) as exc:
+            raise RuntimeError(f"network: {getattr(exc, 'reason', exc)}")
+        if not body.get("ok"):
+            raise RuntimeError(body.get("description") or "telegram rejected the request")
+        return body.get("result")
+
+    def _echo(tag: str, text: str) -> None:
+        """Mirror Telegram traffic onto the main REPL so the PC shows what the bot does."""
+        ui.out()  # separate from a possibly half-typed "YOU ›" prompt
+        first = True
+        for line in str(text or "").splitlines() or [""]:
+            prefix = ui.blue("TG " + tag) + " " if first else "     "
+            ui.out("  " + prefix + ui.gray(line))
+            first = False
+
+    def send(chat_id: int, text: str, reply_to: int | None = None) -> None:
+        _echo("→", text)
+        for index, chunk in enumerate(split_message(text)):
+            payload = {"chat_id": chat_id, "text": chunk,
+                       "disable_web_page_preview": True}
+            if reply_to and index == 0:
+                payload["reply_to_message_id"] = reply_to
+            call("sendMessage", payload)
+
+    class Typing:
+        def __init__(self, chat_id: int):
+            self.chat_id = chat_id
+            self.stop_event = threading.Event()
+            self.thread: threading.Thread | None = None
+
+        def __enter__(self):
+            def loop():
+                while not self.stop_event.is_set():
+                    try:
+                        call("sendChatAction", {"chat_id": self.chat_id, "action": "typing"})
+                    except Exception:
+                        return
+                    self.stop_event.wait(4.0)
+            self.thread = threading.Thread(target=loop, daemon=True)
+            self.thread.start()
+            return self
+
+        def __exit__(self, *exc):
+            self.stop_event.set()
+
+    def with_capture(action):
+        cap_ui = CaptureUI()
+        old_ui = harness.ui
+        harness.ui = cap_ui
+        try:
+            action()
+        finally:
+            harness.ui = old_ui
+        return cap_ui.text(), cap_ui
+
+    def run_task(chat_id: int, text: str) -> None:
+        with Typing(chat_id):
+            _, cap_ui = with_capture(lambda: harness.run_turn(text))
+        if cap_ui.answer:
+            reply = cap_ui.answer
+            if cap_ui.footer:
+                reply += f"\n\n· {cap_ui.footer}"
+        elif cap_ui.failed:
+            reply = f"✗ {cap_ui.failed}"
+        else:
+            tail = cap_ui.text()[-1500:].strip()
+            reply = f"No answer.\n{tail}" if tail else "No answer from the model."
+        send(chat_id, reply)
+
+    def handle(update: dict) -> None:
+        message = update.get("message") or {}
+        sender = message.get("from") or {}
+        chat_id = (message.get("chat") or {}).get("id")
+        if not chat_id or sender.get("is_bot"):
+            return
+        if sender.get("id") not in allow:
+            who = sender.get("username") or sender.get("first_name") or "?"
+            ignored = f"ignored id={sender.get('id')} @{who} chat={chat_id}"
+            print("  " + ignored, flush=True)
+            _echo("!", ignored)
+            send(chat_id, f"Not authorized. Your id is {sender.get('id')}; "
+                           "add it to DEEPCODE_TG_ALLOW on the PC.")
+            return
+        text = message.get("text")
+        if not text:
+            send(chat_id, "Text only for now: send a request or /help.")
+            return
+        command, arg = parse_command(text)
+        incoming = f"{command or 'task'}: {one_line(text)[:120]}"
+        print(f"  <- {incoming}", flush=True)
+        _echo("←", incoming)
+        if command:
+            handled = False
+            if command in {"/start", "/help"}:
+                send(chat_id, HELP)
+                handled = True
+            elif command == "/new":
+                txt, _ = with_capture(harness.new_session)
+                send(chat_id, txt or "new chat started")
+                handled = True
+            elif command in {"/history", "/chats"}:
+                txt, _ = with_capture(lambda: harness.cmd_history(arg))
+                send(chat_id, txt or "No saved chats yet.")
+                handled = True
+            elif command == "/resume":
+                number = arg.lstrip("#").strip()
+                if not number.isdigit():
+                    send(chat_id, "Usage: /resume N — N is the number from /history.")
+                    handled = True
+                else:
+                    txt, _ = with_capture(lambda: harness.cmd_resume(number))
+                    send(chat_id, txt or "That chat has no usable messages.")
+                    handled = True
+            elif command == "/rename":
+                txt, _ = with_capture(lambda: harness.cmd_rename(arg))
+                send(chat_id, txt or "Renamed.")
+                handled = True
+            elif command == "/delete":
+                # Simplified delete without confirmation for bot
+                number = arg.split()[0] if arg.split() else ""
+                if number.lstrip("#").isdigit():
+                    sid = harness._pick(number)
+                    if sid:
+                        info = store.get_session(sid) or {}
+                        title = ellipsize(info.get("title") or "Untitled chat", 40)
+                        store.delete_session(sid)
+                        if sid == harness.session_id:
+                            harness.new_session()
+                        send(chat_id, f'Deleted "{title}".')
+                        handled = True
+            elif command == "/status":
+                cfg = harness.cfg
+                threads = f"{cfg.threads} threads" if cfg.threads else "auto threads"
+                lines = [
+                    f"MODEL      {cfg.model}",
+                    f"BACKEND    {cfg.backend} · ctx {cfg.ctx} · {threads}",
+                    f"WORKSPACE  {cfg.workspace}",
+                    f"LIMITS     {cfg.max_steps} steps · {cfg.max_minutes} min",
+                ]
+                sid = harness.session_id
+                if sid is None:
+                    lines.append("CHAT       not started (first request creates it)")
+                else:
+                    info = store.get_session(sid) or {}
+                    lines.append(f"CHAT       #{sid} · {info.get('title') or 'Untitled chat'}")
+                lines.append(f"DATABASE   {store.path or 'in memory'}")
+                send(chat_id, "\n".join(lines))
+                handled = True
+            if not handled:
+                send(chat_id, f"Unknown command {command}.\n\n{HELP}")
+            return
+        try:
+            send(chat_id, "Working on it…")
+            run_task(chat_id, text)
+        except Exception as exc:
+            send(chat_id, f"✗ {type(exc).__name__}: {exc}")
+
+    def one_line(text: str) -> str:
+        return " ".join(str(text or "").split())
+
+    # -- bootstrap offset (skip stale updates on first start) ---
+    offset = state.load()
+    if offset is None:
+        stale = call("getUpdates", {"offset": -1, "timeout": 0, "allowed_updates": ["message"]}) or []
+        if stale:
+            offset = int(stale[-1].get("update_id") or 0) + 1
+            state.save(offset)
+            print("  skipped updates queued before this start", flush=True)
+
+    # -- start ---
+    me = call("getMe")
+    print(f"\n  bot        @{me.get('username')}")
+    print(f"  allowed    {sorted(allow)}")
+    print(f"  workspace  {cfg.workspace}")
+    print(f"  database   {store.path or 'in memory'}")
+    print("  listening (Ctrl+C stops)\n", flush=True)
+
+    while not stop_event.is_set():
+        try:
+            updates = call("getUpdates", {
+                "offset": offset, "timeout": 25,
+                "allowed_updates": ["message"]}, timeout=40) or []
+        except KeyboardInterrupt:
+            break
+        except Exception as exc:
+            print(f"! {exc}", file=sys.stderr, flush=True)
+            time.sleep(3)
+            continue
+        for update in updates:
+            offset = int(update.get("update_id") or 0) + 1
+            state.save(offset)
+            try:
+                handle(update)
+            except Exception as exc:
+                print(f"! {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+
+    harness.close()
+
+
 # --------------------------------------------------------------------------
 # Entry point
 # --------------------------------------------------------------------------
@@ -2025,6 +2487,48 @@ def main(argv=None) -> int:
     harness = Harness(args, ui)
     ui.banner(args, harness.store.path)
 
+    # --- command suggestions (Tab on Unix, inline "/" on Windows) ---
+    COMMANDS = [
+        "/help", "/new", "/history", "/chats", "/resume", "/delete", "/rename",
+        "/exit", "/quit", "/bot", "/bot-stop"
+    ]
+    COMMAND_HINTS = {
+        "/help": "show all commands", "/new": "start a fresh chat",
+        "/history": "list recent chats", "/chats": "list recent chats",
+        "/resume": "reopen a chat", "/delete": "delete a chat",
+        "/rename": "rename current chat", "/exit": "quit", "/quit": "quit",
+        "/bot": "start Telegram bot", "/bot-stop": "stop Telegram bot",
+    }
+
+    if HAVE_READLINE:
+        def _completer(text, state):
+            if not text.startswith("/"):
+                return None
+            matches = [c for c in COMMANDS if c.startswith(text)]
+            if state < len(matches):
+                return matches[state]
+            return None
+
+        readline.set_completer(_completer)
+        readline.parse_and_bind("tab: complete")
+        readline.set_completer_delims(" \t\n")
+
+    def _show_suggestions(text: str) -> None:
+        """Print matching commands when user types a partial or bare /."""
+        prefix = text if text.startswith("/") else "/" + text
+        matches = [c for c in COMMANDS if c.startswith(prefix)]
+        if not matches:
+            matches = COMMANDS
+        ui.out()
+        ui.out("  " + ui.gray("Available commands (Tab to complete):"))
+        for cmd in matches:
+            ui.out("  " + ui.strong(cmd.ljust(12)) + ui.gray(COMMAND_HINTS.get(cmd, "")))
+        ui.out()
+
+    # --- telegram bot state ---
+    bot_thread: threading.Thread | None = None
+    bot_stop_event = threading.Event()
+
     try:
         while True:
             try:
@@ -2036,6 +2540,10 @@ def main(argv=None) -> int:
                 continue
             command, _, rest = task.partition(" ")
             command = command.lower()
+            # Show suggestions for bare / or unrecognized /commands
+            if command == "/" or (command.startswith("/") and command not in COMMANDS and command not in {"/exit", "/quit"}):
+                _show_suggestions(command if command == "/" else "")
+                continue
             if command in {"/exit", "/quit"}:
                 break
             if command == "/new":
@@ -2056,6 +2564,32 @@ def main(argv=None) -> int:
             if command == "/rename":
                 harness.cmd_rename(rest)
                 continue
+            if command == "/bot":
+                if bot_thread is not None and bot_thread.is_alive():
+                    ui.warn("Telegram bot is already running. Use /bot-stop to stop it.")
+                    continue
+                token = os.environ.get("DEEPCODE_TG_TOKEN")
+                allow = os.environ.get("DEEPCODE_TG_ALLOW")
+                if not token:
+                    ui.error("DEEPCODE_TG_TOKEN not set. Set it and restart, or use the standalone telegram_bot.py")
+                    continue
+                if not allow:
+                    ui.error("DEEPCODE_TG_ALLOW not set. Set it to your numeric Telegram id.")
+                    continue
+                ui.out("  Starting Telegram bot in background...")
+                bot_stop_event.clear()
+                bot_thread = threading.Thread(target=_run_bot, args=(args, token, allow, bot_stop_event, harness.store, args, ui), daemon=True)
+                bot_thread.start()
+                ui.meta("Telegram bot started. Send a message to your bot.")
+                continue
+            if command == "/bot-stop":
+                if bot_thread is not None and bot_thread.is_alive():
+                    bot_stop_event.set()
+                    bot_thread.join(timeout=5.0)
+                    ui.meta("Telegram bot stopped.")
+                else:
+                    ui.warn("No bot running.")
+                continue
             try:
                 harness.run_turn(task)
             except KeyboardInterrupt:
@@ -2065,6 +2599,9 @@ def main(argv=None) -> int:
                 ui.error(f"{type(exc).__name__}: {exc}")
                 harness.log("error", error=f"{type(exc).__name__}: {exc}")
     finally:
+        if bot_thread is not None and bot_thread.is_alive():
+            bot_stop_event.set()
+            bot_thread.join(timeout=3.0)
         harness.close()
     return 0
 

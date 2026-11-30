@@ -312,7 +312,7 @@ footer a{color:var(--muted)}
       <div class="step-n">1</div>
       <div>
         <h3>Take the task, trim the history</h3>
-        <p><code>Harness.run_turn()</code> appends the user message and immediately trims the conversation to the context budget. The current task is always preserved; the oldest whole turns go first.</p>
+        <p><code>Harness.run_turn()</code> appends the user message and immediately trims the conversation to the context budget. The current task is always preserved; the oldest whole turns go first — but they are not lost: a compact digest of each dropped turn ("asked … | replied …") stays near the top of the conversation, so the agent can still answer "what did I ask before?".</p>
       </div>
     </div>
     <div class="step">
@@ -412,6 +412,7 @@ footer a{color:var(--muted)}
         <tr><td class="mono"><strong>edit_file</strong></td><td>Replaces exact text; shows a compact diff in the terminal.</td><td>Fails if the old text is absent or occurs more than once, unless <code>replace_all</code> is set. Empty <code>old</code> is rejected.</td></tr>
         <tr><td class="mono"><strong>search_files</strong></td><td>Searches file contents with a regular expression and optional filename glob.</td><td>Case-sensitive by default (<code>(?i)</code> to change); caps at 5,000 files, 100 matches, 1 MB per file; skips binaries and heavy directories.</td></tr>
         <tr><td class="mono"><strong>update_todo</strong></td><td>Replaces the visible checklist for multi-step work.</td><td>Max 12 items; statuses <code>pending</code>, <code>doing</code>, <code>done</code>; the UI redraws the list after each update.</td></tr>
+        <tr><td class="mono"><strong>search_history</strong></td><td>Finds what you asked in earlier saved chats, by date and/or keyword.</td><td>Reads <code>history.db</code>; the date comes from plain words ("yesterday", "November 15", "last week"), the current chat is excluded.</td></tr>
       </tbody>
     </table>
   </div>
@@ -455,7 +456,12 @@ history_budget = max(1500, int((ctx - reserve) * 2.8) - tool_schema)
     <div class="card">
       <span class="tag">Trim order</span>
       <h3>Cheap cuts first</h3>
-      <p>1. Any tool message over 1,500 chars is shortened to an 800-char head plus a 400-char tail. 2. If still over budget, the oldest whole turns are deleted up to the current task. The current request is never removed.</p>
+      <p>1. Any tool message over 1,500 chars is shortened to an 800-char head plus a 400-char tail. 2. If still over budget, the oldest whole turns are replaced by one digest line each ("asked … | replied …"), capped at 2,400 chars. The current request is never removed.</p>
+    </div>
+    <div class="card">
+      <span class="tag">Memory</span>
+      <h3>Across chats</h3>
+      <p>At start, <code>/new</code>, and <code>/resume</code> the system prompt is rebuilt with <code>recall_text()</code>: the last four prompts and replies from up to eight other chats, plus the newest prompt stated outright. The current chat is always excluded from its own memory.</p>
     </div>
     <div class="card">
       <span class="tag">Tool output</span>
@@ -610,14 +616,14 @@ events     id · session_id → sessions.id · ts · kind · data (JSON)
 </section>
 
 <section id="telegram">
-  <div class="sec-head"><span class="sec-num">09</span><h2>Telegram bridge</h2></div>
-  <p class="lead">The same harness, reachable from a phone. <code>telegram_bot.py</code> long-polls the Telegram Bot API from this PC and hands each message to <code>Harness.run_turn()</code>. Nothing on the PC is exposed to the internet.</p>
+  <div class="sec-head"><span class="sec-num">09</span><h2>Telegram bridge (unified)</h2></div>
+  <p class="lead">The Telegram bot is now built into <code>deepcode.py</code> — one binary, one REPL. Start <code>deepcode.py</code>, type <code>/bot</code> to launch the bot in a background thread. It shares the same <code>history.db</code>, so chats from your phone appear in <code>/history</code> on the PC and vice versa. The standalone <code>telegram_bot.py</code> / <code>deepcode-telegram.bat</code> still work and use the same database.</p>
 
   <pre>phone  →  api.telegram.org  ←──────────────  getUpdates (outbound long-poll)
-                                                      │
-                                          telegram_bot.py  →  Harness.run_turn()
-                                                      │            │
-                                          sessions/history.db  Ollama / remote API</pre>
+                                                       │
+                                           deepcode.py /bot  →  Harness.run_turn()
+                                                       │            │
+                                           sessions/history.db  Ollama / remote API</pre>
 
   <div class="grid-2">
     <div class="card">
@@ -633,7 +639,7 @@ events     id · session_id → sessions.id · ts · kind · data (JSON)
     <div class="card">
       <span class="tag">Shared state</span>
       <h3>One database</h3>
-      <p>The bot imports <code>Harness</code> and writes to the same <code>sessions/history.db</code>. A chat started on the phone shows up in the PC's <code>/history</code>, and vice versa — one store, not a mirror.</p>
+      <p>The bot and the REPL write to the same <code>sessions/history.db</code>. A chat started on the phone shows up in the PC's <code>/history</code>, and vice versa — one store, not a mirror.</p>
     </div>
     <div class="card">
       <span class="tag">Pacing</span>
@@ -658,9 +664,9 @@ events     id · session_id → sessions.id · ts · kind · data (JSON)
       <thead><tr><th>Step</th><th class="mono">Command</th><th>What it does</th></tr></thead>
       <tbody>
         <tr><td>1 · Bot</td><td class="mono">@BotFather → /newbot</td><td>Creates the bot and returns a token. Treat the token as a password to this PC.</td></tr>
-        <tr><td>2 · Your id</td><td class="mono">setx DEEPCODE_TG_TOKEN "…"<br>python telegram_bot.py --whoami</td><td>Waits for your first message and prints <code>chat_id=…</code>. That id is not your phone number.</td></tr>
+        <tr><td>2 · Your id</td><td class="mono">setx DEEPCODE_TG_TOKEN "…"<br>python deepcode.py --whoami</td><td>Waits for your first message and prints <code>chat_id=…</code>. That id is not your phone number.</td></tr>
         <tr><td>3 · Allow</td><td class="mono">setx DEEPCODE_TG_ALLOW "123456789"</td><td>Locks the bot to you. Without it the process exits with an error.</td></tr>
-        <tr><td>4 · Run</td><td class="mono">python telegram_bot.py --workspace C:\code\app</td><td>Or double-click <code>deepcode-telegram.bat</code>. Same flags as <code>deepcode.py</code>.</td></tr>
+        <tr><td>4 · Run</td><td class="mono">python deepcode.py --workspace C:\code\app<br>YOU › /bot</td><td>Start deepcode, then type /bot. Or use standalone telegram_bot.py / deepcode-telegram.bat.</td></tr>
       </tbody>
     </table>
   </div>

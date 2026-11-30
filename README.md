@@ -77,8 +77,17 @@ YOU › Fix buggy.py so test_buggy.py passes. Run the test to verify.
 | `list_dir`     | directory listing, optional recursive                       |
 | `search_files` | case-sensitive regex content search with glob filter        |
 | `update_todo`  | checklist for multi-step work                               |
+| `search_history` | what you asked in earlier saved chats, by date or keyword |
 
 A reply with no tool calls ends the turn. There is no `finish()` requirement.
+
+The agent only answers about code, files, apps, and this computer. Anything
+general-knowledge gets the fixed reply "I don't have access." — it has no
+internet access, so guessing is worse than refusing.
+
+It does remember you across chats: a new conversation starts with a digest of
+your recent saved prompts, and questions like "what did I ask yesterday?" are
+answered from `history.db` (by date, keyword, or the automatic lookup).
 
 `AGENTS.md` in the workspace is loaded into the system prompt automatically.
 The real Desktop path is resolved through the registry, so "put it on my
@@ -192,46 +201,67 @@ calls, errors). Old `sessions/*.jsonl` logs are imported into the database
 automatically the first time it is opened; the files are left in place.
 `--resume path\to\old.jsonl` still works.
 
-## Telegram
+## Telegram (unified)
 
-Run the agent from your phone. The bot polls Telegram outbound, so no router
-changes, port forwarding, or public IP are needed — the model and the files
-stay on this PC. Two files: `telegram_bot.py` and `deepcode-telegram.bat`.
+The Telegram bot is now built into the main `deepcode.py` — one interface,
+one process. Start `deepcode.py` normally, then type `/bot` to launch the
+bot in a background thread. It shares the same `history.db`, so chats from
+your phone appear in `/history` on the PC and vice versa.
 
-1. Create the bot: message `@BotFather` on Telegram, send `/newbot`, pick a
-   name, and copy the token (`8123456789:AAH…`). Treat it like a password.
+### Setup (once)
 
-2. Find your numeric id:
+```powershell
+# 1. Create bot with @BotFather, copy token
+setx DEEPCODE_TG_TOKEN "8123456789:AAH..."
 
-   ```powershell
-   setx DEEPCODE_TG_TOKEN "8123456789:AAH..."
-   python telegram_bot.py --whoami
-   ```
+# 2. Get your numeric id
+python deepcode.py --whoami
+# send any message to the bot from your phone; it prints chat_id=...
 
-   Send the bot any message from your phone. It prints `chat_id=… user=…` and
-   exits. That number is not your phone number.
+# 3. Allowlist (new terminal so setx takes effect)
+setx DEEPCODE_TG_ALLOW "123456789"
+```
 
-3. Lock the bot to you, then start it (a new terminal, so `setx` is visible):
+### Running
 
-   ```powershell
-   setx DEEPCODE_TG_ALLOW "123456789"
-   python telegram_bot.py --workspace C:\code\myproject
-   ```
+```powershell
+# Start deepcode, then type /bot inside the REPL
+python deepcode.py --workspace C:\code\myproject
+YOU › /bot
+```
 
-   Or double-click `deepcode-telegram.bat`. Flags are the same as
-   `deepcode.py`, and `--resume` still works.
+Or run the standalone `telegram_bot.py` / `deepcode-telegram.bat` as before —
+they still work and use the same database.
 
-From the phone, send a request like `fix the failing test in buggy.py`, or one
-of `/history [N|all]`, `/resume N`, `/new`, `/rename TITLE`, `/delete N`,
-`/status`, `/help`. One request runs at a time; a second message waits. Long
-turns answer with "working on it" first, then the result split across messages
-at Telegram's 4,096-character limit.
+### Commands (in the REPL)
+
+| Command          | Description                                    |
+|------------------|------------------------------------------------|
+| `/help`          | Show all commands                              |
+| `/new`           | Start a fresh chat                             |
+| `/history [N|all]` | List recent chats                            |
+| `/resume N`      | Reopen chat N from history                     |
+| `/rename TITLE`  | Rename current chat                            |
+| `/delete N`      | Delete chat N (confirms)                       |
+| `/bot`           | Start Telegram bot in background               |
+| `/bot-stop`      | Stop the background bot                        |
+| `/exit` / `/quit`| Quit                                           |
+
+Tab completion: type `/` and press **Tab** to complete a command (on Unix).
+On Windows, typing `/` or an unknown command prints the list of available
+commands with hints.
+
+### From the phone
+
+Send a request like `fix the failing test in buggy.py`, or one of
+`/history [N|all]`, `/resume N`, `/new`, `/rename TITLE`, `/delete N`,
+`/status`, `/help`. One request runs at a time; long turns answer with
+"working on it" first, then the result split across messages at Telegram's
+4,096-character limit.
 
 The bot refuses to start without an allowlist. It uses the same
-`sessions/history.db` as the terminal, so chats written from the phone show up
-under `/history` on the PC and vice versa. Anything the chat can run, it runs
-on your disk as you: keep the PC awake (sleep stops the poll) and don't share
-the token.
+`sessions/history.db` as the terminal. Keep the PC awake (sleep stops the
+poll) and don't share the token.
 
 ## Flags
 
