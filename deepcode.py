@@ -7,6 +7,7 @@ OpenAI-compatible endpoint (DeepSeek, OpenRouter, LM Studio) also works.
 
 import argparse
 import fnmatch
+import html
 import io
 import json
 import os
@@ -20,6 +21,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime
@@ -32,6 +34,13 @@ try:
 except ModuleNotFoundError:
     readline = None  # type: ignore
     HAVE_READLINE = False
+
+try:
+    import msvcrt
+    HAVE_MSVCRT = True
+except ModuleNotFoundError:
+    msvcrt = None  # type: ignore
+    HAVE_MSVCRT = False
 
 from history import DB_NAME, TITLE_MAX, HistoryStore, rel_time
 
@@ -60,7 +69,7 @@ SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".cache",
 # Cool local profile. A 4B model on a 4 GB laptop GPU is split across CPU/GPU;
 # capping threads and output is the only way to keep the CPU from cooking.
 DEFAULT_THREADS = 8
-DEFAULT_CTX = 4096
+DEFAULT_CTX = 8192
 DEFAULT_MAX_PREDICT = 1024
 DEFAULT_TEMPERATURE = 0.2
 NUM_BATCH = 128
@@ -108,6 +117,39 @@ def desktop_path() -> Path | None:
 
 NO_ACCESS_REPLY = "I don't have access."
 
+# The system prompt asks the model to refuse general questions. Small models
+# ignore that, so this is the actual gate: a request only gets answered when it
+# looks like code or this machine (or the turn was a /search turn).
+WORK_HINTS = re.compile(
+    r"\b(code|coding|program|script|function|class|method|variable|loop|bug|debug|fix|refactor|"
+    r"rename|test|tests|build|compile|run|execute|install|uninstall|upgrade|dependency|package|"
+    r"import|module|repo|repository|git|commit|push|pull|branch|merge|diff|patch|version|"
+    r"file|files|folder|directory|path|desktop|drive|disk|workspace|project|app|application|"
+    r"server|client|api|endpoint|request|response|http|url|port|socket|database|sql|query|table|"
+    r"schema|json|yaml|csv|html|css|markdown|config|setting|env|environment|log|error|exception|"
+    r"traceback|stack|syntax|regex|terminal|console|command|shell|powershell|cmd|windows|pc|"
+    r"computer|laptop|screen|monitor|keyboard|mouse|printer|network|wifi|internet|download|"
+    r"upload|zip|extract|archive|python|javascript|typescript|node|npm|pip|venv|docker|ollama|"
+    r"model|agent|prompt|token|llm|ai)\b", re.I)
+CODE_SHAPE = re.compile(
+    r"[\\/]|\b[\w-]+\.(?:py|js|ts|tsx|jsx|html|css|json|md|txt|bat|ps1|sh|ya?ml|c|h|cpp|cs|go|"
+    r"rs|java|sql|db|exe|dll|env|toml|ini|log|lock)\b|[{}<>;=]|`")
+META_REQUEST = re.compile(
+    r"^(hi|hello|hey|yo|sup|good (morning|evening|afternoon)|thanks|thank you|ok|okay|k|cool|nice|"
+    r"what can you do|who are you|what are you)\b[\s!?.,]*", re.I)
+
+
+def is_work_request(task: str) -> bool:
+    """True when the text plausibly concerns code or this computer."""
+    text = str(task or "").strip()
+    if not text:
+        return False
+    if META_REQUEST.match(text) or CODE_SHAPE.search(text):
+        return True
+    if len(text) > 240:          # a pasted log, error, or file is work
+        return True
+    return bool(WORK_HINTS.search(text))
+
 
 def general_section() -> list[str]:
     return [
@@ -124,11 +166,31 @@ def general_section() -> list[str]:
     ]
 
 
-def build_system_prompt(cfg) -> str:
+def web_section() -> list[str]:
+    return [
+        "",
+        "WEB SEARCH TURN (the user typed /search)",
+        "- This one turn may use the web. Answer from the results you were given; call "
+        "web_search for a different or narrower query when they are thin.",
+        "- Give the names the results actually give, the price and currency when one is "
+        "stated, and cite each source with its URL.",
+        "- Never invent a price, address, opening time, or review. Say what the results "
+        "do not say instead of filling it in.",
+        "- You do not know where the user is. If they ask for something 'near me', say the "
+        "results are not local rather than guessing their city.",
+        "- Outside a /search turn you have no web access at all.",
+    ]
+
+
+def build_system_prompt(cfg, web: bool = False) -> str:
+    lead = ("You are deepcode, an assistant running on Windows. You do coding and computer "
+            "tasks with tools.")
+    lead += (" This turn is a web search, so the rules below let you use the results."
+             if web else
+             f" You do not answer general-knowledge questions: you reply exactly "
+             f"'{NO_ACCESS_REPLY}' to them.")
     parts = [
-        "You are deepcode, an assistant running on Windows. You do coding and computer "
-        f"tasks with tools. You do not answer general-knowledge questions: you reply "
-        f"exactly '{NO_ACCESS_REPLY}' to them.",
+        lead,
         f"Workspace: {cfg.workspace}",
         f"Model: {cfg.model}",
         f"OS: {platform.system()} {platform.release()}",
@@ -146,6 +208,10 @@ def build_system_prompt(cfg) -> str:
         "- update_todo: a checklist for multi-step work.",
         "- search_history: look up what the user asked in earlier saved chats, by date or "
         "keyword. You DO have access to earlier chats; never say you cannot recall them.",
+    ]
+    if web:
+        parts.append("- web_search: search the web with DuckDuckGo. Only exists in this turn.")
+    parts += [
         "",
         "HOW TO WORK",
         "1. Inspect before editing: read the file and nearby code first.",
@@ -159,7 +225,7 @@ def build_system_prompt(cfg) -> str:
         "9. Use update_todo for multi-step work and mark items done as you go.",
         "10. Keep explanations short.",
     ]
-    parts += general_section()
+    parts += web_section() if web else general_section()
     desktop = desktop_path()
     if desktop:
         parts.insert(1, f"Desktop: {desktop} (use this exact path for 'the desktop'; "
@@ -283,6 +349,51 @@ def trim_history(messages: list[dict], budget: int) -> None:
                    "content": DIGEST_HEAD + "\n" + "\n".join(lines)}] if lines else []
         messages[1:nxt] = digest
 
+    # A single long turn can exceed the budget by itself: its tool-call arguments
+    # (whole file contents) and observations are re-sent on every step.
+    last_calls = max((i for i, m in enumerate(messages) if m.get("tool_calls")), default=-1)
+    last_tool = max((i for i, m in enumerate(messages) if m.get("role") == "tool"), default=-1)
+    for index, message in enumerate(messages[1:], 1):
+        if total() <= budget:
+            return
+        if message.get("tool_calls") and index != last_calls:
+            for call in message["tool_calls"]:
+                call["arguments"] = {"_trimmed": "already executed; see the tool result"}
+        elif message.get("role") == "tool":
+            content = str(message.get("content") or "")
+            if index == last_tool:
+                if len(content) > 600:
+                    message["content"] = content[:300] + "\n...[trimmed]...\n" + content[-150:]
+            elif len(content) > 200:
+                message["content"] = content.splitlines()[0][:200] + "\n...[trimmed]..."
+    # Last resort: drop the oldest tool-call groups of the current turn, newest kept.
+    while total() > budget:
+        groups = [i for i, m in enumerate(messages[1:], 1) if m.get("tool_calls")]
+        if len(groups) < 2:
+            # Only one tool-call group left and still over budget: squeeze it.
+            if groups:
+                idx = groups[0]
+                # Trim the assistant's tool-call arguments
+                msg = messages[idx]
+                if msg.get("tool_calls"):
+                    for call in msg["tool_calls"]:
+                        call["arguments"] = {"_trimmed": "already executed; see the tool result"}
+                # Trim the following tool message(s)
+                end = idx + 1
+                while end < len(messages) and messages[end].get("role") == "tool":
+                    content = str(messages[end].get("content") or "")
+                    if len(content) > 200:
+                        messages[end]["content"] = content.splitlines()[0][:200] + "\n...[trimmed]..."
+                    end += 1
+                if total() <= budget:
+                    return
+            break
+        start = groups[0]
+        end = start + 1
+        while end < len(messages) and messages[end].get("role") == "tool":
+            end += 1
+        del messages[start:end]
+
 
 def merge_ollama_event(state: dict, data: dict) -> dict:
     msg = data.get("message") or {}
@@ -323,6 +434,10 @@ def tool_shell(h, args: dict) -> str:
     command = str(args.get("command", "")).strip()
     if not command:
         raise ToolError("command is required")
+    # shortcut: a quoted "&&" is rejected too; rare enough to keep the check dumb.
+    if "&&" in command or "||" in command:
+        raise ToolError("PowerShell 5.1 has no && or ||; join commands with ';' "
+                        "or make separate shell calls")
     try:
         timeout = int(args.get("timeout", SHELL_TIMEOUT))
     except (TypeError, ValueError):
@@ -544,6 +659,73 @@ def tool_search_history(h, args: dict) -> str:
     return h.store.history_report(date, keyword, exclude=h.session_id, max_chars=h.tool_chars)
 
 
+# -- web search (only reachable from /search) -------------------------------
+SEARCH_TIMEOUT = 15
+SEARCH_RESULTS = 8
+SEARCH_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+
+
+class SearchError(Exception):
+    """The search could not be done; the caller must not answer from memory."""
+
+
+def ddg_result_url(link: str) -> str:
+    """Unwrap DuckDuckGo's //duckduckgo.com/l/?uddg=<url> redirect."""
+    link = html.unescape(link)
+    match = re.search(r"[?&]uddg=([^&]+)", link)
+    if match:
+        link = urllib.parse.unquote(match.group(1))
+    return "https:" + link if link.startswith("//") else link
+
+
+def web_search(query: str, limit: int = SEARCH_RESULTS) -> list[tuple[str, str, str]]:
+    """DuckDuckGo lite results as (title, url, snippet). Keyless, stdlib only."""
+    query = str(query or "").strip()
+    if not query:
+        raise SearchError("empty query")
+    url = "https://lite.duckduckgo.com/lite/?q=" + urllib.parse.quote(query)
+    request = urllib.request.Request(url, headers={"User-Agent": SEARCH_UA})
+    try:
+        with urllib.request.urlopen(request, timeout=SEARCH_TIMEOUT) as response:
+            body = response.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        if exc.code in (403, 429, 503):
+            raise SearchError(f"DuckDuckGo is rate limiting ({exc.code}); try again shortly") from exc
+        raise SearchError(f"DuckDuckGo HTTP {exc.code}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise SearchError(f"cannot reach DuckDuckGo ({getattr(exc, 'reason', exc)})") from exc
+
+    links = re.findall(r"<a rel=\"nofollow\" href=\"([^\"]+)\" class='result-link'>(.*?)</a>",
+                       body, re.S)
+    snippets = re.findall(r"<td class='result-snippet'>(.*?)</td>", body, re.S)
+    if not links:
+        raise SearchError("DuckDuckGo returned no results (its page layout may have changed)")
+
+    def text_of(raw: str) -> str:
+        plain = html.unescape(re.sub(r"<[^>]+>", " ", raw)).replace("\xa0", " ")
+        return re.sub(r"\s+", " ", plain).strip()
+
+    return [(text_of(title) or "untitled", ddg_result_url(link),
+             text_of(snippets[index]) if index < len(snippets) else "")
+            for index, (link, title) in enumerate(links[:limit])]
+
+
+def search_block(query: str, results: list[tuple[str, str, str]], cap: int) -> str:
+    """Format results for the model. The header says where they came from and when."""
+    lines = [f"[WEB RESULTS for {query!r} · DuckDuckGo · {datetime.now():%Y-%m-%d %H:%M} · "
+             f"answer from these; they can be stale or wrong]"]
+    for index, (title, link, snippet) in enumerate(results, 1):
+        lines.append(f"{index}. {title}\n   {link}\n   {snippet}")
+    return clip("\n".join(lines), cap)
+
+
+def tool_web_search(h, args: dict) -> str:
+    query = str(args.get("query") or "").strip()
+    if not query:
+        raise ToolError("query is required")
+    return search_block(query, web_search(query, 6), h.tool_chars)
+
+
 TOOL_FUNCS = {
     "shell": tool_shell,
     "list_dir": tool_list_dir,
@@ -555,15 +737,25 @@ TOOL_FUNCS = {
     "search_history": tool_search_history,
 }
 
+# Kept out of TOOL_FUNCS on purpose: the web is reachable only from a /search turn.
+WEB_TOOL_FUNCS = {"web_search": tool_web_search}
+
 
 def execute_tool(h, name: str, args: dict) -> str:
     func = TOOL_FUNCS.get(name)
     if func is None:
-        return f"ERROR: unknown tool {name!r}. Available: {', '.join(TOOL_FUNCS)}"
+        if name in WEB_TOOL_FUNCS:
+            if not getattr(h, "web", False):
+                return "ERROR: web_search only exists inside /search. Say you have no web access."
+            func = WEB_TOOL_FUNCS[name]
+        else:
+            return f"ERROR: unknown tool {name!r}. Available: {', '.join(TOOL_FUNCS)}"
     try:
         return clip(str(func(h, args)), h.tool_chars)
     except ToolError as exc:
         return f"ERROR: {exc}"
+    except SearchError as exc:
+        return f"ERROR: search failed: {exc}"
     except Exception as exc:  # a broken tool must never kill the loop
         return f"ERROR: {type(exc).__name__}: {exc}"
 
@@ -654,6 +846,15 @@ TOOL_SCHEMAS = [
         }, "required": []},
     }},
 ]
+
+# Sent to the model only during a /search turn, together with the prefetched results.
+WEB_SEARCH_SCHEMA = {"type": "function", "function": {
+    "name": "web_search",
+    "description": "Search the web with DuckDuckGo. Only available during /search. Use it when the results you were given are thin, off-topic, or you need a different query.",
+    "parameters": {"type": "object", "properties": {
+        "query": {"type": "string", "description": "Search words, e.g. 'nike dri-fit shirt price'."},
+    }, "required": ["query"]},
+}}
 
 # --------------------------------------------------------------------------
 # Presentation
@@ -915,6 +1116,7 @@ class UI:
             "  " + self.gray("Type a request.") + "  "
             + self.strong("/new") + self.gray(" resets.") + "  "
             + self.strong("/history") + self.gray(" past chats.") + "  "
+            + self.strong("/search") + self.gray(" web.") + "  "
             + self.strong("/bot") + self.gray(" starts bot.") + "  "
             + self.strong("/exit") + self.gray(" quits.") + "  "
             + self.strong("Ctrl+C") + self.gray(" aborts.")
@@ -1031,6 +1233,7 @@ class UI:
         self.out("  " + self.strong("/resume [N]") + self.gray("       reopen a chat from the list"))
         self.out("  " + self.strong("/rename TITLE") + self.gray("     rename the current chat"))
         self.out("  " + self.strong("/delete N") + self.gray("         delete a chat from the list"))
+        self.out("  " + self.strong("/search QUERY") + self.gray("     search the web and answer from the results"))
         self.out("  " + self.strong("/bot") + self.gray("              start Telegram bot (background)"))
         self.out("  " + self.strong("/bot-stop") + self.gray("           stop Telegram bot"))
         self.out("  " + self.strong("/exit") + self.gray("             quit (or /quit)"))
@@ -1170,7 +1373,8 @@ class OllamaClient:
     def __init__(self, cfg):
         self.cfg = cfg
 
-    def chat(self, messages: list[dict], deadline: float = 0.0) -> dict:
+    def chat(self, messages: list[dict], deadline: float = 0.0,
+             tools: list[dict] | None = None) -> dict:
         cfg = self.cfg
         options = {
             "temperature": cfg.temperature,
@@ -1183,7 +1387,7 @@ class OllamaClient:
         payload = {
             "model": cfg.model,
             "messages": to_ollama_messages(messages),
-            "tools": TOOL_SCHEMAS,
+            "tools": tools or TOOL_SCHEMAS,
             "stream": True,
             "think": False,
             "keep_alive": KEEP_ALIVE,
@@ -1239,7 +1443,8 @@ class OpenAIClient:
     def __init__(self, cfg):
         self.cfg = cfg
 
-    def chat(self, messages: list[dict], deadline: float = 0.0) -> dict:
+    def chat(self, messages: list[dict], deadline: float = 0.0,
+             tools: list[dict] | None = None) -> dict:
         cfg = self.cfg
         base = cfg.api.rstrip("/")
         if not base.endswith("/v1"):
@@ -1247,7 +1452,7 @@ class OpenAIClient:
         payload = {
             "model": cfg.model,
             "messages": to_openai_messages(messages),
-            "tools": TOOL_SCHEMAS,
+            "tools": tools or TOOL_SCHEMAS,
             "tool_choice": "auto",
             "temperature": cfg.temperature,
             "max_tokens": cfg.max_predict,
@@ -1330,12 +1535,15 @@ class Harness:
         self._listing: list[int] = []        # chat ids behind the last /history numbering
         self._ps_shown = False
         self._db_warned = False
+        self.web = False                     # true only inside a /search turn
         self.system_prompt = build_system_prompt(cfg)
         self.base_prompt = self.system_prompt
+        self.web_prompt = build_system_prompt(cfg, web=True)
         # ~2.8 chars/token measured on code and JSON; keep room for the answer too.
         reserve = min(cfg.max_predict, 1024)
         self.history_budget = max(1500, int((cfg.ctx - reserve) * 2.8)
-                                  - len(json.dumps(TOOL_SCHEMAS)))
+                                  - len(json.dumps(TOOL_SCHEMAS))
+                                  - len(json.dumps(WEB_SEARCH_SCHEMA)))
         self.tool_chars = min(MAX_TOOL_CHARS, max(1500, int(cfg.ctx * 0.75)))
         try:
             self.store = HistoryStore(Path(cfg.session_dir))
@@ -1589,8 +1797,44 @@ class Harness:
         else:
             self.ui.meta(f"{threads} · ctx {self.cfg.ctx}")
 
-    def run_turn(self, task: str) -> None:
-        note = self.history_note(task)          # looked up before this prompt is saved
+    def tools(self) -> list[dict]:
+        """What the model is allowed to see this turn."""
+        return TOOL_SCHEMAS + [WEB_SEARCH_SCHEMA] if self.web else TOOL_SCHEMAS
+
+    def run_search(self, query: str = "") -> None:
+        """/search: fetch results first, then answer from them. No results, no turn."""
+        query = str(query or "").strip().strip('"').strip("'").strip()
+        if not query:
+            self.ui.warn("usage: /search WHAT TO LOOK UP")
+            return
+        self.ui.meta("web · DuckDuckGo · searching…")
+        try:
+            results = web_search(query, SEARCH_RESULTS)
+        except SearchError as exc:
+            self.ui.error(f"search failed: {exc}")
+            self.ui.warn("nothing was sent to the model; run /search again")
+            return
+        self.log("search", query=query, results=len(results))
+        self.ui.meta(f"web · {len(results)} results · answering from them")
+        self.run_turn(query, note=search_block(query, results, self.tool_chars), web=True)
+
+    def run_turn(self, task: str, note: str = "", web: bool = False) -> None:
+        self.web = web
+        # Swapped here rather than restored later: the next turn sets index 0 again,
+        # and system messages are never appended to the saved history.
+        self.messages[0] = {"role": "system",
+                            "content": self.web_prompt if web else self.system_prompt}
+        if not web and not is_work_request(task) and not self.HISTORY_INTENT.search(task):
+            # Deterministic gate: a 4B model only sometimes obeys the prompt's
+            # refusal rule, so a general question never reaches it at all.
+            self.append({"role": "user", "content": task})
+            self.append({"role": "assistant", "content": NO_ACCESS_REPLY})
+            self.log("refused", task=task)
+            self.ui.done(NO_ACCESS_REPLY, 0.0, 0, 0)
+            self.ui.warn("this is a coding agent · /search WHAT TO LOOK UP uses the web")
+            return
+        if not note and not web:
+            note = self.history_note(task)      # looked up before this prompt is saved
         user_message = {"role": "user", "content": task}
         self.append(user_message)
         if note:                                # shown to the model only; not saved to history
@@ -1618,7 +1862,7 @@ class Harness:
                 self.ui.out()
                 try:
                     with Spinner(self.ui, self.ui.step_prefix(step)) as spin:
-                        result = self.client.chat(self.messages, deadline)
+                        result = self.client.chat(self.messages, deadline, self.tools())
                 except TaskTimeout:
                     self.ui.stop(f"time limit ({self.cfg.max_minutes} min) reached")
                     self.log("timeout")
@@ -1790,6 +2034,30 @@ def self_check() -> None:
 
     schema_names = {tool["function"]["name"] for tool in TOOL_SCHEMAS}
     assert schema_names == set(TOOL_FUNCS), f"schema/function mismatch: {schema_names ^ set(TOOL_FUNCS)}"
+    assert "web_search" not in schema_names, "the web tool leaked into the default toolset"
+    assert set(WEB_TOOL_FUNCS) == {WEB_SEARCH_SCHEMA["function"]["name"]}
+
+    prompts = argparse.Namespace(workspace=root, model="m")
+    code_prompt = build_system_prompt(prompts)
+    web_prompt = build_system_prompt(prompts, web=True)
+    assert NO_ACCESS_REPLY in code_prompt and "WEB SEARCH TURN" not in code_prompt
+    assert "WEB SEARCH TURN" in web_prompt and NO_ACCESS_REPLY not in web_prompt
+    assert "web_search" not in code_prompt and "web_search" in web_prompt
+
+    off = argparse.Namespace(todo=[])          # no .web: web tools must stay shut
+    assert execute_tool(off, "web_search", {"query": "x"}).startswith("ERROR:")
+    assert "search only exists inside /search" in execute_tool(off, "web_search", {"query": "x"})
+    assert ddg_result_url("//duckduckgo.com/l/?uddg=https%3A%2F%2Fa.bc%2Fx") == "https://a.bc/x"
+    assert ddg_result_url("https://plain.example/y") == "https://plain.example/y"
+    block = search_block("q", [("Title", "https://e.x", "snippet")], 400)
+    assert "'q'" in block and "https://e.x" in block and "DuckDuckGo" in block
+
+    assert not is_work_request("give me lasagna recipe")
+    assert not is_work_request("who won the 2010 world cup")
+    assert is_work_request("fix the failing test in buggy.py")
+    assert is_work_request("make a folder called photos on the desktop")
+    assert is_work_request("C:\\Users\\me\\app\\main.py is broken")
+    assert is_work_request("hello") and is_work_request("thanks")   # meta, answered briefly
 
     fake = argparse.Namespace(todo=[])
     tool_update_todo(fake, {"items": [{"task": "x", "status": "doing"}]})
@@ -1945,9 +2213,11 @@ def self_check() -> None:
         class FakeClient:
             def __init__(self):
                 self.calls = 0
+                self.seen_tools = []
 
-            def chat(self, messages, deadline=0.0):
+            def chat(self, messages, deadline=0.0, tools=None):
                 self.calls += 1
+                self.seen_tools.append([t["function"]["name"] for t in tools or []])
                 if self.calls == 1:
                     return {"content": "", "thinking": "", "tool_calls": [],
                             "completion_tokens": 1, "prompt_tokens": 4000,
@@ -1962,6 +2232,15 @@ def self_check() -> None:
         harness.run_turn("create the file")
         assert harness.client.calls == 2, harness.client.calls
         assert harness.messages[-1] == {"role": "assistant", "content": "ok"}
+        assert all("web_search" not in names for names in harness.client.seen_tools), \
+            "a normal turn was offered web_search"
+        assert NO_ACCESS_REPLY in harness.messages[0]["content"]
+
+        calls = harness.client.calls
+        harness.run_turn("give me lasagna recipe")
+        assert harness.client.calls == calls, "a general question reached the model"
+        assert harness.messages[-1] == {"role": "assistant", "content": NO_ACCESS_REPLY}
+        assert harness.web is False
         harness.close()
 
     print("self-check OK")
@@ -2168,6 +2447,7 @@ def _run_bot(args, token: str, allow_str: str, stop_event: threading.Event,
     HELP = """deepcode on Telegram
 
 Send any text to run it as a coding request.
+/search WHAT      search the web and answer from the results
 /history [N|all]  recent chats
 /resume N         reopen chat N
 /new              start a fresh chat
@@ -2214,12 +2494,13 @@ Runs on your PC against your files. One request at a time."""
 
     def _echo(tag: str, text: str) -> None:
         """Mirror Telegram traffic onto the main REPL so the PC shows what the bot does."""
-        ui.out()  # separate from a possibly half-typed "YOU ›" prompt
+        lines = [""]  # separate from a possibly half-typed "YOU ›" prompt
         first = True
         for line in str(text or "").splitlines() or [""]:
             prefix = ui.blue("TG " + tag) + " " if first else "     "
-            ui.out("  " + prefix + ui.gray(line))
+            lines.append("  " + prefix + ui.gray(line))
             first = False
+        emit_block(ui, lines)
 
     def send(chat_id: int, text: str, reply_to: int | None = None) -> None:
         _echo("→", text)
@@ -2261,9 +2542,7 @@ Runs on your PC against your files. One request at a time."""
             harness.ui = old_ui
         return cap_ui.text(), cap_ui
 
-    def run_task(chat_id: int, text: str) -> None:
-        with Typing(chat_id):
-            _, cap_ui = with_capture(lambda: harness.run_turn(text))
+    def reply_from(chat_id: int, cap_ui) -> None:
         if cap_ui.answer:
             reply = cap_ui.answer
             if cap_ui.footer:
@@ -2275,6 +2554,11 @@ Runs on your PC against your files. One request at a time."""
             reply = f"No answer.\n{tail}" if tail else "No answer from the model."
         send(chat_id, reply)
 
+    def run_task(chat_id: int, text: str) -> None:
+        with Typing(chat_id):
+            _, cap_ui = with_capture(lambda: harness.run_turn(text))
+        reply_from(chat_id, cap_ui)
+
     def handle(update: dict) -> None:
         message = update.get("message") or {}
         sender = message.get("from") or {}
@@ -2284,7 +2568,6 @@ Runs on your PC against your files. One request at a time."""
         if sender.get("id") not in allow:
             who = sender.get("username") or sender.get("first_name") or "?"
             ignored = f"ignored id={sender.get('id')} @{who} chat={chat_id}"
-            print("  " + ignored, flush=True)
             _echo("!", ignored)
             send(chat_id, f"Not authorized. Your id is {sender.get('id')}; "
                            "add it to DEEPCODE_TG_ALLOW on the PC.")
@@ -2295,7 +2578,6 @@ Runs on your PC against your files. One request at a time."""
             return
         command, arg = parse_command(text)
         incoming = f"{command or 'task'}: {one_line(text)[:120]}"
-        print(f"  <- {incoming}", flush=True)
         _echo("←", incoming)
         if command:
             handled = False
@@ -2323,6 +2605,15 @@ Runs on your PC against your files. One request at a time."""
                 txt, _ = with_capture(lambda: harness.cmd_rename(arg))
                 send(chat_id, txt or "Renamed.")
                 handled = True
+            elif command == "/search":
+                if not arg.strip():
+                    send(chat_id, "Usage: /search WHAT TO LOOK UP")
+                    handled = True
+                else:
+                    with Typing(chat_id):
+                        _, cap_ui = with_capture(lambda: harness.run_search(arg))
+                    reply_from(chat_id, cap_ui)
+                    handled = True
             elif command == "/delete":
                 # Simplified delete without confirmation for bot
                 number = arg.split()[0] if arg.split() else ""
@@ -2403,6 +2694,156 @@ Runs on your PC against your files. One request at a time."""
                 print(f"! {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
 
     harness.close()
+
+
+# --------------------------------------------------------------------------
+# Input line with a live command popup
+# --------------------------------------------------------------------------
+_LIVE_INPUT: dict = {}          # holds the editor while a line is being typed
+
+
+def emit_block(ui: "UI", lines: list[str]) -> None:
+    """Print lines underneath a live popup, then put the input line back."""
+    editor = _LIVE_INPUT.get("editor")
+    if editor is None:
+        for line in lines:
+            ui.out(line)
+        return
+    with editor.lock:
+        editor.erase()
+        for line in lines:
+            ui.out(line)
+        editor.draw()
+
+
+class LineEditor:
+    """Read one line, drawing matching /commands above it as the user types.
+
+    Only used when msvcrt is available (Windows): input() there has no readline,
+    and this needs every keystroke before Enter. Elsewhere input()+readline wins.
+    """
+
+    def __init__(self, ui: "UI", commands, hints):
+        self.ui = ui
+        self.commands = list(commands)
+        self.hints = dict(hints)
+        self.lock = threading.RLock()
+        self.buf = ""
+        self.pos = 0
+        self.prompt = ""
+        self.rows = 0           # visual rows the block occupies, input line included
+        self.shown = 0          # of those, how many are popup lines
+
+    # -- pure logic ---------------------------------------------------------
+    def matches(self, text: str | None = None) -> list[str]:
+        text = self.buf if text is None else text
+        if not text.startswith("/") or " " in text:
+            return []
+        return [c for c in self.commands if c.startswith(text)]
+
+    def feed(self, ch: str) -> str | None:
+        """Apply one typed character; returns 'enter'/'eof'/'interrupt' or None."""
+        if ch in ("\r", "\n"):
+            return "enter"
+        if ch == "\x03":
+            return "interrupt"
+        if ch == "\x04":
+            return "eof" if not self.buf else None
+        if ch == "\t":
+            found = self.matches()
+            if found:
+                self.buf = found[0]
+                self.pos = len(self.buf)
+                self.refresh()
+            return None
+        if ch in ("\x08", "\x7f"):
+            if self.pos:
+                self.buf = self.buf[:self.pos - 1] + self.buf[self.pos:]
+                self.pos -= 1
+            self.refresh()
+            return None
+        if ch < " " or ch == "\x1b":
+            return None
+        self.buf = self.buf[:self.pos] + ch + self.buf[self.pos:]
+        self.pos += len(ch)
+        self.refresh()
+        return None
+
+    def special(self, code: str) -> None:
+        """Arrow / Home / End / Delete, which msvcrt reports as escape codes."""
+        if code == "K" and self.pos:
+            self.pos -= 1
+        elif code == "M" and self.pos < len(self.buf):
+            self.pos += 1
+        elif code == "G":
+            self.pos = 0
+        elif code == "O":
+            self.pos = len(self.buf)
+        elif code == "S" and self.pos < len(self.buf):
+            self.buf = self.buf[:self.pos] + self.buf[self.pos + 1:]
+        else:
+            return
+        self.refresh()
+
+    # -- drawing ------------------------------------------------------------
+    def _w(self, text: str) -> None:
+        self.ui.stream.write(text)
+        self.ui.stream.flush()
+
+    def erase(self) -> None:
+        with self.lock:
+            if not self.rows:
+                return
+            if self.rows > 1:
+                self._w(f"\x1b[{self.rows - 1}A")
+            self._w("\r\x1b[J")
+            self.rows = self.shown = 0
+
+    def draw(self) -> None:
+        with self.lock:
+            width, height = shutil.get_terminal_size((80, 24))
+            width = max(20, width)
+            found = self.matches()
+            rows = ["  " + self.ui.strong(cmd.ljust(12)) + "  "
+                    + self.ui.gray(self.hints.get(cmd, "")) for cmd in found]
+            limit = max(3, height - 3)
+            if len(rows) > limit:
+                rows = rows[:limit - 1] + ["  " + self.ui.gray(f"… {len(rows) - limit + 1} more")]
+            if rows:
+                self._w("\n".join(rows) + "\n")
+            self.shown = len(rows)
+            self._w(self.prompt + self.buf)
+            if self.pos < len(self.buf):
+                self._w(f"\x1b[{len(self.buf) - self.pos}D")
+            used = max(1, (visible_len(self.prompt + self.buf) + width - 1) // width)
+            self.rows = self.shown + used
+
+    def refresh(self) -> None:
+        with self.lock:
+            self.erase()
+            self.draw()
+
+    # -- reading ------------------------------------------------------------
+    def read(self, prompt: str) -> str:
+        self._w("\n")
+        self.prompt = prompt.lstrip("\n")
+        self.buf = ""
+        self.pos = 0
+        self.rows = self.shown = 0
+        self.draw()
+        while True:
+            ch = msvcrt.getwch()  # type: ignore[union-attr]
+            if ch in ("\x00", "\xe0"):
+                self.special(msvcrt.getwch())  # type: ignore[union-attr]
+                continue
+            action = self.feed(ch)
+            if action:
+                self.erase()
+                self._w(self.prompt + self.buf + "\n")
+                self.rows = self.shown = 0
+                if action == "enter":
+                    return self.buf
+                raise EOFError if action == "eof" else KeyboardInterrupt
 
 
 # --------------------------------------------------------------------------
@@ -2487,16 +2928,17 @@ def main(argv=None) -> int:
     harness = Harness(args, ui)
     ui.banner(args, harness.store.path)
 
-    # --- command suggestions (Tab on Unix, inline "/" on Windows) ---
+    # --- command suggestions (live popup on Windows, Tab via readline on Unix) ---
     COMMANDS = [
         "/help", "/new", "/history", "/chats", "/resume", "/delete", "/rename",
-        "/exit", "/quit", "/bot", "/bot-stop"
+        "/search", "/exit", "/quit", "/bot", "/bot-stop"
     ]
     COMMAND_HINTS = {
         "/help": "show all commands", "/new": "start a fresh chat",
         "/history": "list recent chats", "/chats": "list recent chats",
         "/resume": "reopen a chat", "/delete": "delete a chat",
-        "/rename": "rename current chat", "/exit": "quit", "/quit": "quit",
+        "/rename": "rename current chat", "/search": "search the web, answer from results",
+        "/exit": "quit", "/quit": "quit",
         "/bot": "start Telegram bot", "/bot-stop": "stop Telegram bot",
     }
 
@@ -2520,10 +2962,21 @@ def main(argv=None) -> int:
         if not matches:
             matches = COMMANDS
         ui.out()
-        ui.out("  " + ui.gray("Available commands (Tab to complete):"))
+        ui.out("  " + ui.gray("Available commands:"))
         for cmd in matches:
             ui.out("  " + ui.strong(cmd.ljust(12)) + ui.gray(COMMAND_HINTS.get(cmd, "")))
         ui.out()
+
+    def _read_task() -> str:
+        """One line of input; a live popup lists /commands where Windows allows it."""
+        if not (HAVE_MSVCRT and sys.stdin and sys.stdin.isatty()):
+            return input(ui.prompt())
+        editor = LineEditor(ui, COMMANDS, COMMAND_HINTS)
+        _LIVE_INPUT["editor"] = editor
+        try:
+            return editor.read(ui.prompt())
+        finally:
+            _LIVE_INPUT.pop("editor", None)
 
     # --- telegram bot state ---
     bot_thread: threading.Thread | None = None
@@ -2532,7 +2985,7 @@ def main(argv=None) -> int:
     try:
         while True:
             try:
-                task = input(ui.prompt()).strip()
+                task = _read_task().strip()
             except (EOFError, KeyboardInterrupt):
                 ui.out()
                 break
@@ -2563,6 +3016,9 @@ def main(argv=None) -> int:
                 continue
             if command == "/rename":
                 harness.cmd_rename(rest)
+                continue
+            if command == "/search":
+                harness.run_search(rest)
                 continue
             if command == "/bot":
                 if bot_thread is not None and bot_thread.is_alive():

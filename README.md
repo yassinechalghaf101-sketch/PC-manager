@@ -83,7 +83,11 @@ A reply with no tool calls ends the turn. There is no `finish()` requirement.
 
 The agent only answers about code, files, apps, and this computer. Anything
 general-knowledge gets the fixed reply "I don't have access." — it has no
-internet access, so guessing is worse than refusing.
+internet access, so guessing is worse than refusing. That refusal is not left to
+the model: a request with no code/computer/chat-history signal in it never
+reaches the model at all (`is_work_request` in `deepcode.py`), because a small
+model only sometimes obeys a prompt. A request it misreads as general gets the
+same one-line refusal and is not answered — rephrase it, or use `/search`.
 
 It does remember you across chats: a new conversation starts with a digest of
 your recent saved prompts, and questions like "what did I ask yesterday?" are
@@ -100,7 +104,7 @@ Defaults are tuned for a laptop with limited VRAM:
 | Flag            | Default | Why                                          |
 | --------------- | ------- | -------------------------------------------- |
 | `--threads`     | 8       | leaves CPU headroom; biggest heat lever      |
-| `--ctx`         | 4096    | smaller KV cache and prompt                  |
+| `--ctx`         | 8192    | room for tools; 4096 starves the agent      |
 | `--max-predict` | 1024    | caps runaway generations                     |
 | `--max-minutes` | 20      | hard wall-clock stop per request; 0 disables |
 | `--max-steps`   | 60      | bounds total model turns                     |
@@ -108,8 +112,9 @@ Defaults are tuned for a laptop with limited VRAM:
 The system prompt is static and the conversation is append-only, so Ollama can
 reuse its prompt cache. History is trimmed before each turn from `--ctx` and
 `--max-predict`, leaving room for the answer; raise `--ctx` to keep more
-history. Tool output is capped at 6,000 characters (3,072 at the default 4k
-context).
+history. Tool output is capped at 6,000 characters. 4,096 is not enough for
+tool work — the prompt alone (rules, schemas, one file read) fills it, so a
+long turn ends in "empty reply"; 8,192 is the default for that reason.
 
 `--doctor` measures the real model once and prints load time, generation speed,
 and the GPU/CPU split:
@@ -119,7 +124,7 @@ BACKEND    ollama
 MODEL      qwen3.5:4b
 LOAD       0.01s
 GEN        17.0 tok/s (16 tokens)
-SETTINGS   ctx 4096 · 8 threads · max predict 1024
+SETTINGS   ctx 8192 · 8 threads · max predict 1024
 MEMORY     3.7 GB · GPU 50% · CPU 50%
 ! WARN     CPU fallback is active; expect heat.
 ```
@@ -243,21 +248,56 @@ they still work and use the same database.
 | `/resume N`      | Reopen chat N from history                     |
 | `/rename TITLE`  | Rename current chat                            |
 | `/delete N`      | Delete chat N (confirms)                       |
+| `/search QUERY`  | Search the web, answer from the results        |
 | `/bot`           | Start Telegram bot in background               |
 | `/bot-stop`      | Stop the background bot                        |
 | `/exit` / `/quit`| Quit                                           |
 
-Tab completion: type `/` and press **Tab** to complete a command (on Unix).
-On Windows, typing `/` or an unknown command prints the list of available
-commands with hints.
+Command list while typing: start a line with `/` and the matching commands
+appear above the input line, each with a one-line hint. Keep typing to narrow
+the list, press **Tab** to complete, **Enter** to run. On Unix the line is read
+by `readline`, so use **Tab** to complete there instead.
+
+### /search (the only way out)
+
+```
+YOU › /search what is the price of a new nike shirt
+  web · DuckDuckGo · searching…
+  web · 8 results · answering from them
+```
+
+`/search` fetches the results in Python *first*, hands them to the model as
+part of the prompt, and lets it run one more query itself (`web_search`) if
+those results are thin. Every answer has to come from them.
+
+Nothing else changes. Every other turn is exactly as restricted as before:
+
+| | normal turn | `/search` turn |
+|---|---|---|
+| tools sent to the model | the same 7, no web tool | those 7 plus `web_search` |
+| system prompt | `GENERAL QUESTIONS (STRICT RULE)` | `WEB SEARCH TURN` |
+| the general-question gate | applies (the request may not reach the model) | skipped, the query is answered |
+| a web tool call | `ERROR: web_search only exists inside /search` | runs |
+
+The web tool is left out of `TOOL_SCHEMAS` on purpose, so the model cannot see
+or call it outside `/search` — the restriction is enforced by what is sent, not
+by asking the model nicely. If the fetch fails (offline, rate-limited,
+DuckDuckGo changed its page) the command stops with an error and **no turn
+runs**, so nothing gets invented from memory. There is no API key: it reads
+`lite.duckduckgo.com`, which is an undocumented page and can rate-limit a burst
+of searches.
+
+The query is sent exactly as typed — "near me" included. The model is told it
+does not know where the user is, so it reports what the results say instead of
+guessing a city.
 
 ### From the phone
 
 Send a request like `fix the failing test in buggy.py`, or one of
 `/history [N|all]`, `/resume N`, `/new`, `/rename TITLE`, `/delete N`,
-`/status`, `/help`. One request runs at a time; long turns answer with
-"working on it" first, then the result split across messages at Telegram's
-4,096-character limit.
+`/search QUERY`, `/status`, `/help`. One request runs at a time; long turns
+answer with "working on it" first, then send the result split across messages
+at Telegram's 4,096-character limit.
 
 The bot refuses to start without an allowlist. It uses the same
 `sessions/history.db` as the terminal. Keep the PC awake (sleep stops the
@@ -275,7 +315,7 @@ poll) and don't share the token.
 | `--max-steps`   | 60                       | Model turns per request                                                |
 | `--max-minutes` | 20                       | Wall-clock cap per request                                             |
 | `--threads`     | 8                        | Ollama CPU threads, 0 = auto                                           |
-| `--ctx`         | 4096                     | Context window in tokens                                               |
+| `--ctx`         | 8192                     | Context window in tokens                                               |
 | `--max-predict` | 1024                     | Max generated tokens per call                                          |
 | `--temperature` | 0.2                      | Sampling temperature                                                   |
 | `--color`       | `auto`                   | `auto`, `always`, `never`                                              |

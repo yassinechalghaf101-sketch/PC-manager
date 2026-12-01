@@ -215,7 +215,7 @@ footer a{color:var(--muted)}
     </div>
     <div class="stats">
       <div class="stat"><b>2,346</b><span>lines · 98 KB</span></div>
-      <div class="stat"><b>7</b><span>tools</span></div>
+      <div class="stat"><b>8</b><span>tools</span></div>
       <div class="stat"><b>0</b><span>dependencies</span></div>
     </div>
   </div>
@@ -223,7 +223,7 @@ footer a{color:var(--muted)}
     <div class="term-bar"><i></i><i></i><i></i></div>
     <pre><span class="b">D E E P C O D E</span>
 <span class="d">MODEL</span>     qwen3.5:4b
-<span class="d">BACKEND</span>   ollama · ctx 4096 · 8 threads
+<span class="d">BACKEND</span>   ollama · ctx 8192 · 8 threads
 
 <span class="d">YOU</span> › fix buggy.py so the test passes
 
@@ -319,7 +319,7 @@ footer a{color:var(--muted)}
       <div class="step-n">2</div>
       <div>
         <h3>Ask the model</h3>
-        <p><code>client.chat()</code> sends the system prompt, history, and all seven tool schemas. Ollama streams NDJSON chunks and Ctrl+C stops generation; the OpenAI path is a normal request/response call.</p>
+        <p><code>client.chat()</code> sends the system prompt, history, and the tool schemas for this turn (seven, or eight inside <code>/search</code>). Ollama streams NDJSON chunks and Ctrl+C stops generation; the OpenAI path is a normal request/response call.</p>
       </div>
     </div>
     <div class="step">
@@ -367,9 +367,10 @@ footer a{color:var(--muted)}
 │   ├── _open_session() · _load_session()  <span class="c"># resume latest, by number, or by path</span>
 │   ├── cmd_history · cmd_resume · cmd_delete · cmd_rename
 │   └── run_turn(task)
+│       ├── is_work_request()      <span class="c"># no signal → refuse, no model call</span>
 │       ├── trim_history()         <span class="c"># char budget from ctx</span>
 │       ├── client.chat()          <span class="c"># Ollama stream / OpenAI JSON</span>
-│       ├── execute_tool()         <span class="c"># 7 tools, clipped observations</span>
+│       ├── execute_tool()         <span class="c"># 7 tools (+web_search in /search)</span>
 │       └── append() + log()       <span class="c"># messages and events to history.db</span>
 ├── <span class="k">doctor</span>(cfg, ui)              <span class="c"># measure load, tok/s, GPU split</span>
 └── <span class="k">self_check</span>()                <span class="c"># no model required</span></pre>
@@ -383,7 +384,7 @@ footer a{color:var(--muted)}
         <tr><td><strong>Presentation</strong></td><td class="mono">UI, Spinner, args_summary, diff</td><td>Monochrome Apple-ish layout with one blue accent; live step timings; edit diffs; todo rendering.</td></tr>
         <tr><td><strong>Model clients</strong></td><td class="mono">OllamaClient, OpenAIClient, merge_ollama_event</td><td>Native Ollama streaming with <code>num_ctx</code>, <code>num_thread</code>, <code>num_predict</code>; OpenAI-compatible JSON with tools.</td></tr>
         <tr><td><strong>Harness</strong></td><td class="mono">Harness</td><td>Owns history, todo state, repeat guard, deadline, logging, resume, and model unload on exit.</td></tr>
-        <tr><td><strong>Tools</strong></td><td class="mono">TOOL_SCHEMAS, TOOL_FUNCS, execute_tool, clip</td><td>Seven functions plus their JSON schemas; centralized error handling; output clipping.</td></tr>
+        <tr><td><strong>Tools</strong></td><td class="mono">TOOL_SCHEMAS, TOOL_FUNCS, WEB_SEARCH_SCHEMA, execute_tool, clip</td><td>Seven functions plus their JSON schemas; one gated web tool; centralized error handling; output clipping.</td></tr>
         <tr><td><strong>Context</strong></td><td class="mono">message_size, trim_history</td><td>Estimates characters per message; shortens large tool output; drops the oldest whole turns.</td></tr>
         <tr><td><strong>Sessions</strong></td><td class="mono">_open_session, _load_session, drop_incomplete_tail</td><td>SQLite chats; resume latest, by number, or by legacy path; discards an interrupted tool-call tail.</td></tr>
         <tr><td><strong>History store</strong></td><td class="mono">history.py · HistoryStore</td><td><code>sessions/history.db</code> holds chats, messages, and events; one-time JSONL import; write errors warn once and never raise.</td></tr>
@@ -398,8 +399,8 @@ footer a{color:var(--muted)}
 </section>
 
 <section id="tools">
-  <div class="sec-head"><span class="sec-num">04</span><h2>The seven tools</h2></div>
-  <p class="lead">The model sees the same JSON schemas on every backend. Inputs are checked centrally; a bad call returns an error string and the loop continues.</p>
+  <div class="sec-head"><span class="sec-num">04</span><h2>The seven tools, plus one</h2></div>
+  <p class="lead">The model sees the same JSON schemas on every backend. Inputs are checked centrally; a bad call returns an error string and the loop continues. The eighth tool, <code>web_search</code>, is only sent during <code>/search</code>.</p>
 
   <div class="tbl-wrap">
     <table>
@@ -413,6 +414,7 @@ footer a{color:var(--muted)}
         <tr><td class="mono"><strong>search_files</strong></td><td>Searches file contents with a regular expression and optional filename glob.</td><td>Case-sensitive by default (<code>(?i)</code> to change); caps at 5,000 files, 100 matches, 1 MB per file; skips binaries and heavy directories.</td></tr>
         <tr><td class="mono"><strong>update_todo</strong></td><td>Replaces the visible checklist for multi-step work.</td><td>Max 12 items; statuses <code>pending</code>, <code>doing</code>, <code>done</code>; the UI redraws the list after each update.</td></tr>
         <tr><td class="mono"><strong>search_history</strong></td><td>Finds what you asked in earlier saved chats, by date and/or keyword.</td><td>Reads <code>history.db</code>; the date comes from plain words ("yesterday", "November 15", "last week"), the current chat is excluded.</td></tr>
+        <tr><td class="mono"><strong>web_search</strong></td><td>Searches the web with DuckDuckGo. <strong>Only during <code>/search</code></strong>: the schema is not sent on any other turn, and calling it returns "only exists inside /search".</td><td>Keyless; parses <code>lite.duckduckgo.com</code>. Fails loudly instead of answering from memory; 15 s timeout, 6 results per call, clipped to the tool budget.</td></tr>
       </tbody>
     </table>
   </div>
@@ -438,15 +440,16 @@ footer a{color:var(--muted)}
   <h3>The history budget</h3>
   <p>The budget is computed once per launch from the context window, then enforced before every turn:</p>
   <pre>reserve        = min(--max-predict, 1024)
-tool_schema    = len(json.dumps(TOOL_SCHEMAS))       <span class="c"># ~3,815 chars</span>
-history_budget = max(1500, int((ctx - reserve) * 2.8) - tool_schema)
-<span class="c"># ctx 4096 → 4,786 chars for system + conversation</span></pre>
+tool_schema    = len(json.dumps(TOOL_SCHEMAS))       <span class="c"># ~4,363 chars</span>
+history_budget = max(1500, int((ctx - reserve) * 2.8) - tool_schema
+                         - len(json.dumps(WEB_SEARCH_SCHEMA)))
+<span class="c"># ctx 8192 → ~15.3k chars for system + conversation</span></pre>
 
-  <div class="budget" aria-label="Approximate token split for a 4096-token context">
+  <div class="budget" aria-label="Approximate token split for an 8192-token context">
     <div class="budget-bar">
-      <div class="sys">tool schemas<br>≈ 1.3k</div>
-      <div class="sys">system<br>≈ 0.5k</div>
-      <div class="hist">history<br>≤ 1.2k</div>
+      <div class="sys">tool schemas<br>≈ 1.6k</div>
+      <div class="sys">system<br>≈ 0.9k</div>
+      <div class="hist">history<br>≤ 4.6k</div>
       <div class="res">answer<br>≈ 1.0k</div>
     </div>
     <div class="budget-note"><span>exact split depends on code density</span><span>rough token view · not to scale</span></div>
@@ -456,7 +459,7 @@ history_budget = max(1500, int((ctx - reserve) * 2.8) - tool_schema)
     <div class="card">
       <span class="tag">Trim order</span>
       <h3>Cheap cuts first</h3>
-      <p>1. Any tool message over 1,500 chars is shortened to an 800-char head plus a 400-char tail. 2. If still over budget, the oldest whole turns are replaced by one digest line each ("asked … | replied …"), capped at 2,400 chars. The current request is never removed.</p>
+      <p>1. Any tool message over 1,500 chars is shortened to an 800-char head plus a 400-char tail. 2. If still over budget, the oldest whole turns are replaced by one digest line each ("asked … | replied …"), capped at 2,400 chars. 3. A single turn too big on its own is squeezed: executed tool calls lose their arguments (file contents live on disk) and tool messages shrink to a 300/150 head and tail. The current request is never removed.</p>
     </div>
     <div class="card">
       <span class="tag">Memory</span>
@@ -466,7 +469,7 @@ history_budget = max(1500, int((ctx - reserve) * 2.8) - tool_schema)
     <div class="card">
       <span class="tag">Tool output</span>
       <h3>Adaptive clipping</h3>
-      <p><code>min(6,000, max(1,500, ctx × 0.75))</code>. At the default 4k context that is 3,072 chars; at 8k it reaches the 6,000 cap. The full observation still goes to the events table.</p>
+      <p><code>min(6,000, max(1,500, ctx × 0.75))</code>. At the 8k default that is the 6,000-char cap. The full observation still goes to the events table.</p>
     </div>
     <div class="card">
       <span class="tag">Caching</span>
@@ -538,7 +541,7 @@ events     id · session_id → sessions.id · ts · kind · data (JSON)
     <div class="card">
       <span class="tag">Commands</span>
       <h3><code>/history</code>, <code>/resume</code>, <code>/delete</code></h3>
-      <p><code>/history [N|all]</code> lists chats, current one marked. <code>/rename TITLE</code> retitles; <code>/delete N</code> asks y/N and cascades. <code>/new</code> starts a fresh chat and leaves the old one saved. <code>/exit</code> or <code>/quit</code> leaves; Ctrl+C aborts the current step.</p>
+      <p><code>/history [N|all]</code> lists chats, current one marked. <code>/rename TITLE</code> retitles; <code>/delete N</code> asks y/N and cascades. <code>/new</code> starts a fresh chat and leaves the old one saved. <code>/search QUERY</code> fetches DuckDuckGo results first and only then asks the model. <code>/exit</code> or <code>/quit</code> leaves; Ctrl+C aborts the current step.</p>
     </div>
     <div class="card">
       <span class="tag">Legacy logs</span>
@@ -562,6 +565,16 @@ events     id · session_id → sessions.id · ts · kind · data (JSON)
       <span class="tag">By design</span>
       <h3>No clamp, no prompt</h3>
       <p>File tools reach the whole disk and shell runs as you. The model executes what it emits. There is no approval step and no dry-run mode.</p>
+    </div>
+    <div class="card">
+      <span class="tag">Network</span>
+      <h3>Closed until you type /search</h3>
+      <p>The harness has no web access. <code>/search</code> fetches results in Python and sends them with the turn; outside it the web tool is missing from the request entirely, not just discouraged.</p>
+    </div>
+    <div class="card">
+      <span class="tag">Refusal</span>
+      <h3>Checked in code, not just the prompt</h3>
+      <p><code>is_work_request()</code> runs before every turn: a request with no code, file, computer, or chat-history signal gets <code>I don't have access.</code> and never reaches the model. Keyword matching can misread an odd coding request — it refuses rather than answers.</p>
     </div>
     <div class="card">
       <span class="tag">Consequence</span>
