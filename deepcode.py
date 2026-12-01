@@ -72,8 +72,8 @@ DEFAULT_THREADS = 8
 DEFAULT_CTX = 8192
 DEFAULT_MAX_PREDICT = 1024
 DEFAULT_TEMPERATURE = 0.2
-NUM_BATCH = 128
-KEEP_ALIVE = "2m"
+NUM_BATCH = 512
+KEEP_ALIVE = "15m"          # seconds Ollama keeps the model warm after a turn
 
 
 class ToolError(Exception):
@@ -224,6 +224,8 @@ def build_system_prompt(cfg, web: bool = False) -> str:
         "8. Shell calls are separate processes: pass workdir or use absolute paths.",
         "9. Use update_todo for multi-step work and mark items done as you go.",
         "10. Keep explanations short.",
+        "11. Write files straight to their final path; do not copy or move afterwards.",
+        "12. Stay under the per-turn tool limits; when one is hit, answer with what you have.",
     ]
     parts += web_section() if web else general_section()
     desktop = desktop_path()
@@ -723,6 +725,11 @@ def tool_web_search(h, args: dict) -> str:
     query = str(args.get("query") or "").strip()
     if not query:
         raise ToolError("query is required")
+    for previous in h.web_queries:
+        if query_overlap(query, previous) >= 0.6:
+            raise ToolError(f"you already searched for something very close to {previous!r}. "
+                            "Refine it or answer from the results you have")
+    h.web_queries.append(query)
     return search_block(query, web_search(query, 6), h.tool_chars)
 
 
@@ -739,6 +746,21 @@ TOOL_FUNCS = {
 
 # Kept out of TOOL_FUNCS on purpose: the web is reachable only from a /search turn.
 WEB_TOOL_FUNCS = {"web_search": tool_web_search}
+WEB_MAX_CALLS = 2                  # searches per /search turn, then the tool is dropped
+
+TOOL_TURN_BUDGETS = {             # max calls of one tool per user turn
+    "web_search": 3, "shell": 12, "list_dir": 6, "read_file": 8, "write_file": 4,
+    "edit_file": 6, "search_files": 5, "update_todo": 8,
+}
+
+
+def query_overlap(a: str, b: str) -> float:
+    """Jaccard overlap of word tokens; >= 0.6 means 'same search'."""
+    atok = set(re.findall(r"[a-z0-9]+", str(a).lower()))
+    btok = set(re.findall(r"[a-z0-9]+", str(b).lower()))
+    if not atok or not btok:
+        return 0.0
+    return len(atok & btok) / len(atok | btok)
 
 
 def execute_tool(h, name: str, args: dict) -> str:
@@ -1536,6 +1558,9 @@ class Harness:
         self._ps_shown = False
         self._db_warned = False
         self.web = False                     # true only inside a /search turn
+        self.web_queries: list[str] = []     # queries already searched this turn
+        self.tool_budget: dict[str, int] = {}  # calls left per tool this turn
+        self.stalls = 0                      # consecutive steps without progress
         self.system_prompt = build_system_prompt(cfg)
         self.base_prompt = self.system_prompt
         self.web_prompt = build_system_prompt(cfg, web=True)
@@ -1799,7 +1824,12 @@ class Harness:
 
     def tools(self) -> list[dict]:
         """What the model is allowed to see this turn."""
-        return TOOL_SCHEMAS + [WEB_SEARCH_SCHEMA] if self.web else TOOL_SCHEMAS
+        if not self.web:
+            return TOOL_SCHEMAS
+        if len(self.web_queries) >= WEB_MAX_CALLS:
+            # It already searched twice: take the tool away so it has to answer.
+            return TOOL_SCHEMAS
+        return TOOL_SCHEMAS + [WEB_SEARCH_SCHEMA]
 
     def run_search(self, query: str = "") -> None:
         """/search: fetch results first, then answer from them. No results, no turn."""
@@ -1843,6 +1873,9 @@ class Harness:
         self.todo = []
         self.repeat_key = None
         self.repeat_count = 0
+        self.web_queries = []
+        self.tool_budget = dict(TOOL_TURN_BUDGETS)
+        self.stalls = 0
         started = time.perf_counter()
         deadline = started + self.cfg.max_minutes * 60 if self.cfg.max_minutes else 0.0
         self.log("task", task=task)
@@ -1949,7 +1982,12 @@ class Harness:
 
                     summary = args_summary(name, args)
                     seconds = 0.0
-                    if self.repeat_count >= 3:
+                    budget = self.tool_budget.get(name)
+                    if budget is not None and budget <= 0:
+                        observation = (f"ERROR: {name} has no calls left for this request "
+                                       f"(limit {TOOL_TURN_BUDGETS[name]}). Work with what you have "
+                                       "or answer now.")
+                    elif self.repeat_count >= 3:
                         observation = (f"ERROR: {name} was already called with these exact arguments "
                                        f"{self.repeat_count} times. Use a different approach.")
                     else:
@@ -1957,6 +1995,8 @@ class Harness:
                             with Spinner(self.ui, self.ui.tool_prefix(name, summary), "RUNNING") as tool_spin:
                                 observation = execute_tool(self, name, args)
                             seconds = tool_spin.elapsed
+                            if budget is not None:
+                                self.tool_budget[name] = budget - 1
                         except KeyboardInterrupt:
                             for rest in calls[index:]:
                                 self.append({"role": "tool", "tool_call_id": rest.get("id"),
@@ -1980,6 +2020,23 @@ class Harness:
                         self.ui.diff(args)
                     else:
                         self.ui.result(observation)
+
+                # Stall check: a step counts as progress only when every call
+                # came back clean. Repeated failures are the loop signature.
+                failed = any(str(m.get("content") or "").startswith("ERROR:")
+                             for m in self.messages if m.get("role") == "tool"
+                             and m.get("tool_call_id") in {c.get("id") for c in calls})
+                self.stalls = self.stalls + 1 if failed else 0
+                if self.stalls >= 3:
+                    self.messages[-1]["content"] = str(self.messages[-1].get("content") or "") + (
+                        "\n[harness: nothing has worked for 3 steps. Change your approach, "
+                        "or answer with what you have.]")
+                if self.stalls >= 5:
+                    self.ui.stop(f"no progress in {self.stalls} steps; stopping to avoid a loop")
+                    self.log("stalled", steps=self.stalls)
+                    self.append({"role": "assistant",
+                                 "content": "Stopped: the last steps made no progress."})
+                    return
 
                 trim_history(self.messages, self.history_budget)
 
@@ -2262,7 +2319,7 @@ def doctor(cfg, ui: UI) -> int:
     if cfg.threads:
         options["num_thread"] = cfg.threads
     payload = {"model": cfg.model, "prompt": "Count from 1 to 16, separated by spaces.",
-               "stream": False, "keep_alive": "30s", "options": options}
+               "stream": False, "keep_alive": KEEP_ALIVE, "options": options}
     request = urllib.request.Request(
         native_base(cfg.api) + "/api/generate",
         data=json.dumps(payload).encode("utf-8"),
