@@ -277,7 +277,7 @@ Nothing else changes. Every other turn is exactly as restricted as before:
 
 | | normal turn | `/search` turn |
 |---|---|---|
-| tools sent to the model | the same 7, no web tool | those 7 plus `web_search` |
+| tools sent to the model | the same 8, no web tool | those 8 plus `web_search` |
 | system prompt | `ANSWERING QUESTIONS` | `WEB SEARCH TURN` |
 | the local-only gate | applies (general knowledge never reaches the model) | skipped, the query is answered |
 | a web tool call | `ERROR: web_search only exists inside /search` | runs |
@@ -285,10 +285,12 @@ Nothing else changes. Every other turn is exactly as restricted as before:
 The web tool is left out of `TOOL_SCHEMAS` on purpose, so the model cannot see
 or call it outside `/search` — the restriction is enforced by what is sent, not
 by asking the model nicely. If the fetch fails (offline, rate-limited,
-DuckDuckGo changed its page) the command stops with an error and **no turn
-runs**, so nothing gets invented from memory. There is no API key: it reads
+DuckDuckGo's bot check) the command stops with an error and **no turn runs**, so
+nothing gets invented from memory. There is no API key: it reads
 `lite.duckduckgo.com`, which is an undocumented page and can rate-limit a burst
-of searches.
+of searches. It sends a mobile user agent because DuckDuckGo answers its
+`anomaly.js` bot check to desktop ones; if both agents are refused, the error
+says the network is blocked instead of blaming the page layout.
 
 The query is sent exactly as typed — "near me" included. The model is told it
 does not know where the user is, so it reports what the results say instead of

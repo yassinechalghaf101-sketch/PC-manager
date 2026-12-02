@@ -785,7 +785,14 @@ def tool_search_history(h, args: dict) -> str:
 # -- web search (only reachable from /search) -------------------------------
 SEARCH_TIMEOUT = 15
 SEARCH_RESULTS = 8
-SEARCH_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+# DuckDuckGo answers its bot check (HTTP 202 anomaly.js) to desktop user agents but
+# still serves the lite results page to mobile ones; the second is the fallback.
+SEARCH_UAS = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 "
+    "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+)
 
 
 class SearchError(Exception):
@@ -807,22 +814,33 @@ def web_search(query: str, limit: int = SEARCH_RESULTS) -> list[tuple[str, str, 
     if not query:
         raise SearchError("empty query")
     url = "https://lite.duckduckgo.com/lite/?q=" + urllib.parse.quote(query)
-    request = urllib.request.Request(url, headers={"User-Agent": SEARCH_UA})
-    try:
-        with urllib.request.urlopen(request, timeout=SEARCH_TIMEOUT) as response:
-            body = response.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as exc:
-        if exc.code in (403, 429, 503):
-            raise SearchError(f"DuckDuckGo is rate limiting ({exc.code}); try again shortly") from exc
-        raise SearchError(f"DuckDuckGo HTTP {exc.code}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise SearchError(f"cannot reach DuckDuckGo ({getattr(exc, 'reason', exc)})") from exc
+    body = ""
+    for agent in SEARCH_UAS:
+        request = urllib.request.Request(
+            url, headers={"User-Agent": agent, "Accept-Language": "en-US,en;q=0.9"})
+        try:
+            with urllib.request.urlopen(request, timeout=SEARCH_TIMEOUT) as response:
+                body = response.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            if exc.code in (202, 403, 429, 503):
+                body = ""
+                continue
+            raise SearchError(f"DuckDuckGo HTTP {exc.code}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise SearchError(f"cannot reach DuckDuckGo ({getattr(exc, 'reason', exc)})") from exc
+        if "anomaly.js" in body or "challenge-form" in body:   # its bot check, not a result page
+            body = ""
+            continue
+        break
+    if not body:
+        raise SearchError("DuckDuckGo is refusing automated searches from this network "
+                          "(bot check or rate limit); wait a few minutes and try /search again")
 
     links = re.findall(r"<a rel=\"nofollow\" href=\"([^\"]+)\" class='result-link'>(.*?)</a>",
                        body, re.S)
     snippets = re.findall(r"<td class='result-snippet'>(.*?)</td>", body, re.S)
     if not links:
-        raise SearchError("DuckDuckGo returned no results (its page layout may have changed)")
+        raise SearchError("DuckDuckGo returned no results for this query")
 
     def text_of(raw: str) -> str:
         plain = html.unescape(re.sub(r"<[^>]+>", " ", raw)).replace("\xa0", " ")
@@ -2251,6 +2269,28 @@ def self_check() -> None:
     assert ddg_result_url("https://plain.example/y") == "https://plain.example/y"
     block = search_block("q", [("Title", "https://e.x", "snippet")], 400)
     assert "'q'" in block and "https://e.x" in block and "DuckDuckGo" in block
+    real_urlopen = urllib.request.urlopen
+
+    class _Challenge:                     # what DuckDuckGo sends to a desktop UA
+        status = 202
+
+        def read(self):
+            return b"<html><form id='challenge-form' action='/anomaly.js'></form></html>"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    urllib.request.urlopen = lambda *a, **k: _Challenge()
+    try:
+        web_search("probe")
+        raise AssertionError("a duckduckgo bot check was parsed as results")
+    except SearchError as exc:
+        assert "bot check" in str(exc), exc
+    finally:
+        urllib.request.urlopen = real_urlopen
     assert execute_tool(off, "write_file", {
         "path": "x.txt", "content": "Ingredients: flour\nPreheat the oven."}).startswith("ERROR:")
     assert CODE_HINT.search("ingredients = ['flour']") and not CODE_HINT.search("Preheat the oven")
