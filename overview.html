@@ -319,7 +319,7 @@ footer a{color:var(--muted)}
       <div class="step-n">2</div>
       <div>
         <h3>Ask the model</h3>
-        <p><code>client.chat()</code> sends the system prompt, history, and the tool schemas for this turn (seven, or eight inside <code>/search</code>). Ollama streams NDJSON chunks and Ctrl+C stops generation; the OpenAI path is a normal request/response call.</p>
+        <p><code>client.chat()</code> sends the system prompt, history, and the tool schemas for this turn (eight, or nine inside <code>/search</code>). Ollama streams NDJSON chunks and Ctrl+C stops generation; the OpenAI path is a normal request/response call.</p>
       </div>
     </div>
     <div class="step">
@@ -353,6 +353,9 @@ footer a{color:var(--muted)}
     <div class="guard"><b>Empty reply</b><span>Trim to half budget, retry once, then report prompt tokens and <code>done_reason</code>.</span></div>
     <div class="guard"><b>Context</b><span>History is char-budgeted from <code>--ctx</code>; tool output is clipped adaptively.</span></div>
     <div class="guard"><b>Tool calls</b><span>Bad arguments become an error observation, not a crash.</span></div>
+    <div class="guard"><b>Tool budget</b><span>Each tool has a per-turn cap; <code>web_search</code> is dropped after two searches.</span></div>
+    <div class="guard"><b>Stalls</b><span>Five steps in a row with an error stop the turn with a clear message.</span></div>
+    <div class="guard"><b>Scope</b><span>General knowledge is refused in code before the model; greetings and date/time are answered in code.</span></div>
   </div>
 </section>
 
@@ -367,10 +370,10 @@ footer a{color:var(--muted)}
 │   ├── _open_session() · _load_session()  <span class="c"># resume latest, by number, or by path</span>
 │   ├── cmd_history · cmd_resume · cmd_delete · cmd_rename
 │   └── run_turn(task)
-│       ├── is_work_request()      <span class="c"># no signal → refuse, no model call</span>
+│       ├── is_local_request() · system_note() <span class="c"># local-only gate + measured specs</span>
 │       ├── trim_history()         <span class="c"># char budget from ctx</span>
 │       ├── client.chat()          <span class="c"># Ollama stream / OpenAI JSON</span>
-│       ├── execute_tool()         <span class="c"># 7 tools (+web_search in /search)</span>
+│       ├── execute_tool()         <span class="c"># 8 tools (+web_search in /search)</span>
 │       └── append() + log()       <span class="c"># messages and events to history.db</span>
 ├── <span class="k">doctor</span>(cfg, ui)              <span class="c"># measure load, tok/s, GPU split</span>
 └── <span class="k">self_check</span>()                <span class="c"># no model required</span></pre>
@@ -384,7 +387,7 @@ footer a{color:var(--muted)}
         <tr><td><strong>Presentation</strong></td><td class="mono">UI, Spinner, args_summary, diff</td><td>Monochrome Apple-ish layout with one blue accent; live step timings; edit diffs; todo rendering.</td></tr>
         <tr><td><strong>Model clients</strong></td><td class="mono">OllamaClient, OpenAIClient, merge_ollama_event</td><td>Native Ollama streaming with <code>num_ctx</code>, <code>num_thread</code>, <code>num_predict</code>; OpenAI-compatible JSON with tools.</td></tr>
         <tr><td><strong>Harness</strong></td><td class="mono">Harness</td><td>Owns history, todo state, repeat guard, deadline, logging, resume, and model unload on exit.</td></tr>
-        <tr><td><strong>Tools</strong></td><td class="mono">TOOL_SCHEMAS, TOOL_FUNCS, WEB_SEARCH_SCHEMA, execute_tool, clip</td><td>Seven functions plus their JSON schemas; one gated web tool; centralized error handling; output clipping.</td></tr>
+        <tr><td><strong>Tools</strong></td><td class="mono">TOOL_SCHEMAS, TOOL_FUNCS, WEB_SEARCH_SCHEMA, execute_tool, clip</td><td>Eight functions plus their JSON schemas; one gated web tool; centralized error handling; output clipping.</td></tr>
         <tr><td><strong>Context</strong></td><td class="mono">message_size, trim_history</td><td>Estimates characters per message; shortens large tool output; drops the oldest whole turns.</td></tr>
         <tr><td><strong>Sessions</strong></td><td class="mono">_open_session, _load_session, drop_incomplete_tail</td><td>SQLite chats; resume latest, by number, or by legacy path; discards an interrupted tool-call tail.</td></tr>
         <tr><td><strong>History store</strong></td><td class="mono">history.py · HistoryStore</td><td><code>sessions/history.db</code> holds chats, messages, and events; one-time JSONL import; write errors warn once and never raise.</td></tr>
@@ -399,8 +402,8 @@ footer a{color:var(--muted)}
 </section>
 
 <section id="tools">
-  <div class="sec-head"><span class="sec-num">04</span><h2>The seven tools, plus one</h2></div>
-  <p class="lead">The model sees the same JSON schemas on every backend. Inputs are checked centrally; a bad call returns an error string and the loop continues. The eighth tool, <code>web_search</code>, is only sent during <code>/search</code>.</p>
+  <div class="sec-head"><span class="sec-num">04</span><h2>The eight tools, plus one</h2></div>
+  <p class="lead">The model sees the same JSON schemas on every backend. Inputs are checked centrally; a bad call returns an error string and the loop continues. The ninth tool, <code>web_search</code>, is only sent during <code>/search</code>.</p>
 
   <div class="tbl-wrap">
     <table>
@@ -409,7 +412,7 @@ footer a{color:var(--muted)}
         <tr><td class="mono"><strong>shell</strong></td><td>Runs PowerShell 5.1 as the current user. Full disk; can build, test, git, and install.</td><td>New process per call; <code>workdir</code>; timeout 120 s default, 600 s max. Only the shell is killed on timeout — grandchildren may survive. UTF-8 is forced on redirected output.</td></tr>
         <tr><td class="mono"><strong>list_dir</strong></td><td>Lists directories first, then files with sizes.</td><td>Non-recursive by default; recursive walks cap at 500 entries and skip <code>.git</code>, <code>node_modules</code>, caches, and build output.</td></tr>
         <tr><td class="mono"><strong>read_file</strong></td><td>Reads UTF-8 text with 1-based line numbers for reference.</td><td>300 lines by default, 2,000 hard cap; <code>offset</code> and <code>limit</code>. Line-number prefixes must not be copied into <code>edit_file</code>.</td></tr>
-        <tr><td class="mono"><strong>write_file</strong></td><td>Creates or overwrites a text file; parent directories are created.</td><td>Overwrites are permanent. Returns the character count and resolved path.</td></tr>
+        <tr><td class="mono"><strong>write_file</strong></td><td>Creates or overwrites a text file; parent directories are created.</td><td>Overwrites are permanent. Returns the character count and resolved path. Outside <code>/search</code>, plain recipe-style prose is refused.</td></tr>
         <tr><td class="mono"><strong>edit_file</strong></td><td>Replaces exact text; shows a compact diff in the terminal.</td><td>Fails if the old text is absent or occurs more than once, unless <code>replace_all</code> is set. Empty <code>old</code> is rejected.</td></tr>
         <tr><td class="mono"><strong>search_files</strong></td><td>Searches file contents with a regular expression and optional filename glob.</td><td>Case-sensitive by default (<code>(?i)</code> to change); caps at 5,000 files, 100 matches, 1 MB per file; skips binaries and heavy directories.</td></tr>
         <tr><td class="mono"><strong>update_todo</strong></td><td>Replaces the visible checklist for multi-step work.</td><td>Max 12 items; statuses <code>pending</code>, <code>doing</code>, <code>done</code>; the UI redraws the list after each update.</td></tr>
@@ -572,9 +575,9 @@ events     id · session_id → sessions.id · ts · kind · data (JSON)
       <p>The harness has no web access. <code>/search</code> fetches results in Python and sends them with the turn; outside it the web tool is missing from the request entirely, not just discouraged.</p>
     </div>
     <div class="card">
-      <span class="tag">Refusal</span>
+      <span class="tag">Live data</span>
       <h3>Checked in code, not just the prompt</h3>
-      <p><code>is_work_request()</code> runs before every turn: a request with no code, file, computer, or chat-history signal gets <code>I don't have access.</code> and never reaches the model. Keyword matching can misread an odd coding request — it refuses rather than answers.</p>
+      <p><code>is_local_request()</code> runs before every turn: general knowledge — recipes, history, science, news, prices, weather — gets a one-line pointer to <code>/search</code> and never reaches the model. A content ask is refused even when wrapped in a local action ("make a file with a pizza recipe"), and <code>write_file</code>/<code>edit_file</code> reject obvious recipe prose. Questions about this computer use measured facts from <code>system_note()</code>; greetings and date questions are answered in code, so a drifting model cannot hijack them.</p>
     </div>
     <div class="card">
       <span class="tag">Consequence</span>

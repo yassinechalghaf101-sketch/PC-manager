@@ -115,12 +115,13 @@ def desktop_path() -> Path | None:
         return None
 
 
-NO_ACCESS_REPLY = "I don't have access."
+LOCAL_ONLY_REPLY = ("I only handle code, files, this computer, and the date. "
+                    "Use /search for anything else.")
 
-# The system prompt asks the model to refuse general questions. Small models
-# ignore that, so this is the actual gate: a request only gets answered when it
-# looks like code or this machine (or the turn was a /search turn).
-WORK_HINTS = re.compile(
+# The model answers questions about this machine, its files, this chat, code, and
+# the date. Everything else is general knowledge and is refused before the model
+# runs; /search is the only turn with web access.
+LOCAL_Q = re.compile(
     r"\b(code|coding|program|script|function|class|method|variable|loop|bug|debug|fix|refactor|"
     r"rename|test|tests|build|compile|run|execute|install|uninstall|upgrade|dependency|package|"
     r"import|module|repo|repository|git|commit|push|pull|branch|merge|diff|patch|version|"
@@ -129,40 +130,161 @@ WORK_HINTS = re.compile(
     r"schema|json|yaml|csv|html|css|markdown|config|setting|env|environment|log|error|exception|"
     r"traceback|stack|syntax|regex|terminal|console|command|shell|powershell|cmd|windows|pc|"
     r"computer|laptop|screen|monitor|keyboard|mouse|printer|network|wifi|internet|download|"
-    r"upload|zip|extract|archive|python|javascript|typescript|node|npm|pip|venv|docker|ollama|"
-    r"model|agent|prompt|token|llm|ai)\b", re.I)
+    r"downloads|upload|zip|extract|archive|python|javascript|typescript|node|npm|pip|venv|docker|"
+    r"ollama|documents|pictures|photos|videos|music|battery|process|processes|installed|service|"
+    r"services|ip|hostname|user|storage|memory|ram|cpu|gpu|hardware|system|os|date|time)\b", re.I)
+META_REQUEST = re.compile(
+    r"^(hi|hello|hey|yo|sup|good (morning|evening|afternoon)|thanks|thank you|ok|okay|k|cool|"
+    r"nice|what can you do|who are you|what are you)\b[\s!?.,]*", re.I)
+DEBUG_Q = re.compile(
+    r"\b(wrong|broke|broken|crash|crashed|failed|failure|issue|problem|happened|blew up)\b", re.I)
+# A local task ("make a file on the desktop") must not smuggle a general-content
+# ask ("…with a pizza recipe"); these win over any local word.
+GENERAL_CONTENT_Q = re.compile(
+    r"(?<!user )\b(?:recipe|recepy|receipe|reciepe|poem|story|joke|essay|song|lyrics|novel|"
+    r"speech|fairy tale|translate|translation|capital of|population of|history of|who won|"
+    r"what year did|how tall is|how old is)\b"
+    r"(?!\s+(?:app|site|website|project|program|parser|scraper|api|database|schema|ui|"
+    r"frontend|backend|manager|generator|editor|viewer|component))\b|"
+    r"\b(?:explain(?:s|ing|ed)?|explanation)\b(?!\s+(?:of\s+)?(?:the|this|that|my|your)?\s*"
+    r"(?:code|error|exception|bug|function|class|file|log|stack|traceback|command|test|tests|"
+    r"config|api|output|script|patch|diff))\b",
+    re.I)
+# Plain-prose markers for the tool guard; code that merely mentions food is exempt.
+PROSE_Q = re.compile(
+    r"\b(ingredients|preheat|tablespoons?|teaspoons?|bake at|serves \d+|"
+    r"once upon a time|chapter one)\b", re.I)
+CODE_HINT = re.compile(r"[{};=]|\b(def|class|import|function|const|let|var|return|print)\b")
+CHAT_INTENT = re.compile(
+    r"\b(?:previous|earlier|last)\s+(?:chat|conversation|prompt|question|session)\b|"
+    r"\b(?:remember|recall|chat history|our (?:chat|conversation)|"
+    r"what did (?:i|we) (?:ask|say|tell|discuss|talk)|did i (?:ask|say|tell)|"
+    r"i (?:asked|said|told)|you (?:said|told))\b", re.I)
+# Used only to add real machine facts to the prompt, never to block a question.
+SYSTEM_Q = re.compile(
+    r"\b(system|machine|computer|desktop|laptop|pc|specs?|specifications?|hardware|"
+    r"cpu|processor|ram|memory|disk|drive|storage|gpu|graphics|video card|"
+    r"operating system|windows version|hostname|username|python version|"
+    r"how much (ram|disk|space|memory)|free space|"
+    r"date|time|clock|today|tomorrow|year)\b", re.I)
+# Exact clock/date questions are answered here, because a small model keeps
+# claiming it has no real-time access even when the date is in its prompt.
+TIME_ONLY_Q = re.compile(
+    r"^\s*(?:(?:what(?:'s| is)?|whats)\s+(?:the\s+)?(?:date|time|day|year)"
+    r"(?:\s+(?:is\s+it|today|now))?|"
+    r"what\s+(?:date|time|day|year)\s+is\s+it(?:\s+today)?|"
+    r"what\s+day\s+is\s+(?:it|today)|"
+    r"(?:current|today'?s)\s+(?:date|time|day)|"
+    r"date\s+today|time\s+now)\s*[?.!]*\s*$", re.I)
 CODE_SHAPE = re.compile(
     r"[\\/]|\b[\w-]+\.(?:py|js|ts|tsx|jsx|html|css|json|md|txt|bat|ps1|sh|ya?ml|c|h|cpp|cs|go|"
     r"rs|java|sql|db|exe|dll|env|toml|ini|log|lock)\b|[{}<>;=]|`")
-META_REQUEST = re.compile(
-    r"^(hi|hello|hey|yo|sup|good (morning|evening|afternoon)|thanks|thank you|ok|okay|k|cool|nice|"
-    r"what can you do|who are you|what are you)\b[\s!?.,]*", re.I)
+GREETING_Q = re.compile(
+    r"^(?:hi|hello|hey|yo|sup|good (?:morning|evening|afternoon))\b[\s!?.,]*$", re.I)
+THANKS_Q = re.compile(r"^(?:thanks|thank you|ok|okay|k|cool|nice)\b[\s!?.,]*$", re.I)
+WHO_Q = re.compile(r"^(?:what can you do|who are you|what are you)\b[\s!?.,]*$", re.I)
 
 
-def is_work_request(task: str) -> bool:
-    """True when the text plausibly concerns code or this computer."""
+def meta_reply(task: str) -> str:
+    """Greetings and meta questions are answered here: a 4B model can drift into
+    the previous request (it once wrote a recipe file on 'hello')."""
+    text = str(task or "").strip()
+    if GREETING_Q.match(text):
+        return ("Hi! I handle code, files, this computer, and the date. "
+                "Use /search for anything else.")
+    if THANKS_Q.match(text):
+        return "You're welcome."
+    if WHO_Q.match(text):
+        return ("I write and fix code, work with files and folders, inspect this computer, "
+                "answer date/time questions, and recall earlier chats. /search handles the web.")
+    return ""
+
+
+def is_local_request(task: str) -> bool:
+    """True for code, this machine, this chat, the date, and debugging. Anything
+    else is general knowledge and is refused before the model is called."""
     text = str(task or "").strip()
     if not text:
         return False
-    if META_REQUEST.match(text) or CODE_SHAPE.search(text):
+    if GENERAL_CONTENT_Q.search(text):
+        return False
+    if META_REQUEST.match(text) or CODE_SHAPE.search(text) or LOCAL_Q.search(text):
         return True
     if len(text) > 240:          # a pasted log, error, or file is work
         return True
-    return bool(WORK_HINTS.search(text))
+    return bool(SYSTEM_Q.search(text) or DEBUG_Q.search(text))
+
+
+@lru_cache(maxsize=1)
+def _cpu_name() -> str:
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_Processor).Name"],
+            capture_output=True, text=True, timeout=8)
+        name = next((line.strip() for line in out.stdout.splitlines() if line.strip()), "")
+        if name:
+            return name
+    except Exception:
+        pass
+    return platform.processor() or platform.machine() or "unknown"
+
+
+def system_note(cfg) -> str:
+    """Measured facts about this machine, so spec questions are answered, not guessed."""
+    try:
+        import ctypes
+
+        class _Memory(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+        memory = _Memory()
+        memory.dwLength = ctypes.sizeof(_Memory)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(memory))
+        ram = (f"{memory.ullTotalPhys / 2**30:.1f} GB total, "
+               f"{memory.ullAvailPhys / 2**30:.1f} GB free")
+    except Exception:
+        ram = "unknown"
+    disks = []
+    for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+        drive = f"{letter}:\\"
+        if os.path.exists(drive):
+            try:
+                usage = shutil.disk_usage(drive)
+                disks.append(f"{letter}: {usage.free / 2**30:.0f} GB free of "
+                             f"{usage.total / 2**30:.0f} GB")
+            except OSError:
+                pass
+    return (
+        "\nSYSTEM FACTS (measured on this machine just now)\n"
+        f"- OS: {platform.system()} {platform.release()} ({platform.version()})\n"
+        f"- Computer: {platform.node()}  User: {os.environ.get('USERNAME', '?')}\n"
+        f"- CPU: {_cpu_name()} ({os.cpu_count()} logical cores)\n"
+        f"- RAM: {ram}\n"
+        f"- Disks: {'; '.join(disks) or 'unknown'}\n"
+        f"- Python: {platform.python_version()}  Workspace: {cfg.workspace}\n"
+        f"- Now: {datetime.now().strftime('%Y-%m-%d %H:%M')}\n"
+    )
 
 
 def general_section() -> list[str]:
     return [
         "",
-        "GENERAL QUESTIONS (STRICT RULE)",
-        "- You only help with code, files, folders, apps, and this computer, and you can "
-        "answer what the user asked you in earlier chats.",
-        "- For ANY general-knowledge question (countries, politics, sports, history, "
-        "science, math, definitions, advice, writing, translation, news, rankings, "
-        "opinions), do NOT answer and do NOT call any tool.",
-        f"- Your entire reply to such a question must be exactly: {NO_ACCESS_REPLY}",
-        "- Add nothing before or after it: no facts, no explanation, no apology, no "
-        "offer to help.",
+        "ANSWERING QUESTIONS",
+        "- In scope: this computer, its files and folders, this chat, code, and the current "
+        "date/time. Debugging is in scope too: what failed, what changed, why a command errored.",
+        "- The current date and time are given above under 'Now'. Answer date/time questions "
+        "directly from it; never say you lack the date.",
+        "- Out of scope: general knowledge such as recipes, history, science, politics, sports, "
+        "advice, translation, news, prices, and weather. Do not answer and do not call a tool; "
+        f"reply exactly: {LOCAL_ONLY_REPLY}",
+        "- Use the SYSTEM FACTS note when present, and inspect files or run local commands when "
+        "you need more. Never invent specs, paths, or command output.",
+        "- You have no web access in this turn; /search is the only way to reach the web.",
+        "- You can answer what the user asked in earlier chats; never say you cannot recall them.",
     ]
 
 
@@ -184,17 +306,16 @@ def web_section() -> list[str]:
 
 def build_system_prompt(cfg, web: bool = False) -> str:
     lead = ("You are deepcode, an assistant running on Windows. You do coding and computer "
-            "tasks with tools.")
+            "tasks with tools, and you answer questions about this machine and the date.")
     lead += (" This turn is a web search, so the rules below let you use the results."
              if web else
-             f" You do not answer general-knowledge questions: you reply exactly "
-             f"'{NO_ACCESS_REPLY}' to them.")
+             " General knowledge is refused with a pointer to /search; you have no web access.")
     parts = [
         lead,
         f"Workspace: {cfg.workspace}",
         f"Model: {cfg.model}",
         f"OS: {platform.system()} {platform.release()}",
-        f"Date: {datetime.now().strftime('%Y-%m-%d')}",
+        f"Now: {datetime.now().strftime('%A, %Y-%m-%d %H:%M')} — answer date/time from this.",
         "",
         "You work in a loop: call tools, read the results, and continue until the "
         "request is done. A reply with no tool calls ends your turn and is shown "
@@ -772,6 +893,11 @@ def execute_tool(h, name: str, args: dict) -> str:
             func = WEB_TOOL_FUNCS[name]
         else:
             return f"ERROR: unknown tool {name!r}. Available: {', '.join(TOOL_FUNCS)}"
+    if not getattr(h, "web", False) and name in ("write_file", "edit_file"):
+        body = str(args.get("content") if name == "write_file" else args.get("new") or "")
+        if PROSE_Q.search(body) and not CODE_HINT.search(body):
+            return ("ERROR: that looks like general-knowledge prose, which is out of scope. "
+                    "Do not write it; tell the user to use /search.")
     try:
         return clip(str(func(h, args)), h.tool_chars)
     except ToolError as exc:
@@ -1854,17 +1980,34 @@ class Harness:
         # and system messages are never appended to the saved history.
         self.messages[0] = {"role": "system",
                             "content": self.web_prompt if web else self.system_prompt}
-        if not web and not is_work_request(task) and not self.HISTORY_INTENT.search(task):
-            # Deterministic gate: a 4B model only sometimes obeys the prompt's
-            # refusal rule, so a general question never reaches it at all.
+        if not web and TIME_ONLY_Q.match(task):
+            reply = f"It is {datetime.now().strftime('%A, %d %B %Y, %H:%M')}."
             self.append({"role": "user", "content": task})
-            self.append({"role": "assistant", "content": NO_ACCESS_REPLY})
+            self.append({"role": "assistant", "content": reply})
+            self.log("clock", task=task)
+            self.ui.done(reply, 0.0, 0, 0)
+            return
+        if not web:
+            meta = meta_reply(task)
+            if meta:
+                self.append({"role": "user", "content": task})
+                self.append({"role": "assistant", "content": meta})
+                self.log("meta", task=task)
+                self.ui.done(meta, 0.0, 0, 0)
+                return
+        if not web and not is_local_request(task) and not CHAT_INTENT.search(task):
+            # Deterministic gate: general knowledge never reaches the model.
+            self.append({"role": "user", "content": task})
+            self.append({"role": "assistant", "content": LOCAL_ONLY_REPLY})
             self.log("refused", task=task)
-            self.ui.done(NO_ACCESS_REPLY, 0.0, 0, 0)
-            self.ui.warn("this is a coding agent · /search WHAT TO LOOK UP uses the web")
+            self.ui.done(LOCAL_ONLY_REPLY, 0.0, 0, 0)
+            self.ui.warn("this agent answers about code, files, this computer, and the date "
+                         "· /search WHAT TO LOOK UP uses the web")
             return
         if not note and not web:
             note = self.history_note(task)      # looked up before this prompt is saved
+        if not web and SYSTEM_Q.search(task):
+            note += ("\n" if note else "") + system_note(self.cfg)
         user_message = {"role": "user", "content": task}
         self.append(user_message)
         if note:                                # shown to the model only; not saved to history
@@ -2097,8 +2240,8 @@ def self_check() -> None:
     prompts = argparse.Namespace(workspace=root, model="m")
     code_prompt = build_system_prompt(prompts)
     web_prompt = build_system_prompt(prompts, web=True)
-    assert NO_ACCESS_REPLY in code_prompt and "WEB SEARCH TURN" not in code_prompt
-    assert "WEB SEARCH TURN" in web_prompt and NO_ACCESS_REPLY not in web_prompt
+    assert "ANSWERING QUESTIONS" in code_prompt and "WEB SEARCH TURN" not in code_prompt
+    assert "WEB SEARCH TURN" in web_prompt and "ANSWERING QUESTIONS" not in web_prompt
     assert "web_search" not in code_prompt and "web_search" in web_prompt
 
     off = argparse.Namespace(todo=[])          # no .web: web tools must stay shut
@@ -2108,13 +2251,31 @@ def self_check() -> None:
     assert ddg_result_url("https://plain.example/y") == "https://plain.example/y"
     block = search_block("q", [("Title", "https://e.x", "snippet")], 400)
     assert "'q'" in block and "https://e.x" in block and "DuckDuckGo" in block
+    assert execute_tool(off, "write_file", {
+        "path": "x.txt", "content": "Ingredients: flour\nPreheat the oven."}).startswith("ERROR:")
+    assert CODE_HINT.search("ingredients = ['flour']") and not CODE_HINT.search("Preheat the oven")
 
-    assert not is_work_request("give me lasagna recipe")
-    assert not is_work_request("who won the 2010 world cup")
-    assert is_work_request("fix the failing test in buggy.py")
-    assert is_work_request("make a folder called photos on the desktop")
-    assert is_work_request("C:\\Users\\me\\app\\main.py is broken")
-    assert is_work_request("hello") and is_work_request("thanks")   # meta, answered briefly
+    assert is_local_request("what is my cpu") and is_local_request("how much RAM do I have")
+    assert is_local_request("what is the date")
+    assert is_local_request("fix the failing test in buggy.py")
+    assert is_local_request("make a folder called photos on the desktop")
+    assert is_local_request("C:\\Users\\me\\app\\main.py is broken")
+    assert is_local_request("hello") and is_local_request("thanks")
+    assert is_local_request("what went wrong with the previous execution in case of a failure")
+    assert not is_local_request("give me pasta recipe")
+    assert not is_local_request("who won the 2010 world cup")
+    assert not is_local_request("what is the capital of france")
+    assert not is_local_request("create a file on desktop and in it give me a pizza recepy")
+    assert not is_local_request("write a poem to notes.txt")
+    assert not is_local_request("create a file explaining recursion")
+    assert is_local_request("write a file explaining this error")     # local noun exempts explain
+    assert is_local_request("create a user story file")               # not general prose
+    assert is_local_request("build a recipe app")                     # code project, not a recipe
+    assert TIME_ONLY_Q.match("what is the date") and TIME_ONLY_Q.match("what time is it")
+    assert TIME_ONLY_Q.match("what's the day today") and TIME_ONLY_Q.match("today's date")
+    assert not TIME_ONLY_Q.match("what time complexity is quicksort")
+    assert meta_reply("hello") and meta_reply("thanks") and meta_reply("what can you do")
+    assert not meta_reply("hello, fix the failing test")   # a real task still reaches the model
 
     fake = argparse.Namespace(todo=[])
     tool_update_todo(fake, {"items": [{"task": "x", "status": "doing"}]})
@@ -2291,12 +2452,12 @@ def self_check() -> None:
         assert harness.messages[-1] == {"role": "assistant", "content": "ok"}
         assert all("web_search" not in names for names in harness.client.seen_tools), \
             "a normal turn was offered web_search"
-        assert NO_ACCESS_REPLY in harness.messages[0]["content"]
+        assert "ANSWERING QUESTIONS" in harness.messages[0]["content"]
 
         calls = harness.client.calls
-        harness.run_turn("give me lasagna recipe")
+        harness.run_turn("give me pasta recipe")
         assert harness.client.calls == calls, "a general question reached the model"
-        assert harness.messages[-1] == {"role": "assistant", "content": NO_ACCESS_REPLY}
+        assert harness.messages[-1] == {"role": "assistant", "content": LOCAL_ONLY_REPLY}
         assert harness.web is False
         harness.close()
 

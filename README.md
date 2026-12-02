@@ -81,13 +81,16 @@ YOU › Fix buggy.py so test_buggy.py passes. Run the test to verify.
 
 A reply with no tool calls ends the turn. There is no `finish()` requirement.
 
-The agent only answers about code, files, apps, and this computer. Anything
-general-knowledge gets the fixed reply "I don't have access." — it has no
-internet access, so guessing is worse than refusing. That refusal is not left to
-the model: a request with no code/computer/chat-history signal in it never
-reaches the model at all (`is_work_request` in `deepcode.py`), because a small
-model only sometimes obeys a prompt. A request it misreads as general gets the
-same one-line refusal and is not answered — rephrase it, or use `/search`.
+The agent answers questions about this computer (from measured local facts via
+`system_note`), its files, this chat, code, and the current date/time. General
+knowledge — recipes, history, science, news, prices, weather — is refused with a
+pointer to `/search`. That refusal is not left to the model: `is_local_request()`
+runs before every turn, so a general question never reaches it and cannot be
+invented. A local action cannot smuggle one in either: a content ask (recipe,
+poem, story, translation…) is refused even when the same request also says
+"file" or "desktop", and `write_file`/`edit_file` reject obvious recipe prose.
+Greetings, thanks, capability questions, and exact date/time answers run in code,
+so a drifting model cannot turn "hello" into the previous request.
 
 It does remember you across chats: a new conversation starts with a digest of
 your recent saved prompts, and questions like "what did I ask yesterday?" are
@@ -275,8 +278,8 @@ Nothing else changes. Every other turn is exactly as restricted as before:
 | | normal turn | `/search` turn |
 |---|---|---|
 | tools sent to the model | the same 7, no web tool | those 7 plus `web_search` |
-| system prompt | `GENERAL QUESTIONS (STRICT RULE)` | `WEB SEARCH TURN` |
-| the general-question gate | applies (the request may not reach the model) | skipped, the query is answered |
+| system prompt | `ANSWERING QUESTIONS` | `WEB SEARCH TURN` |
+| the local-only gate | applies (general knowledge never reaches the model) | skipped, the query is answered |
 | a web tool call | `ERROR: web_search only exists inside /search` | runs |
 
 The web tool is left out of `TOOL_SCHEMAS` on purpose, so the model cannot see
